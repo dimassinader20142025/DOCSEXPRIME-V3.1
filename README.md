@@ -1,37 +1,31 @@
-# 🇹🇳 DocSexprime Tunisie — Version 3.0 (Mobile & Praticiens)
+# 🇹🇳 DocSexprime Tunisie — Version 4.0 (Mobile, Contenu Scientifique & Praticiens)
 
 Plateforme d'éducation sexuelle clinique et d'accompagnement psychosocial pour la jeunesse tunisienne (15-25 ans) et les professionnels de santé. Adaptée au contexte socioculturel et au cadre légal tunisien, disponible en **Français**, **Arabe Tunisien (Dérja)** et **Anglais**.
 
 ---
 
-## 🌟 Nouveautés de la Version 3.0
+## 🌟 Nouveautés de la Version 4.0
 
-1. **Bouton d'Urgence et Discrétion ("Quick Exit")** :
-   - Présent en permanence en haut de page pour permettre aux jeunes de quitter instantanément le site vers une page neutre (Wikipédia Tunisie) en un seul clic, protégeant ainsi leur vie privée sur smartphone ou ordinateur partagé.
-2. **Sécurisation de l'Espace Praticien de Santé** :
-   - Verrouillage par code d'accès clinicien (`DOCSEXPRIME2026` par défaut ou via la variable `CLINICIAN_PASSCODE`).
-   - Modal d'authentification professionnelle et bouton de verrouillage de session en 1 clic.
-3. **Export des Données Cliniques (JSON)** :
-   - Nouveau point d'API `/api/export/qa` permettant aux praticiens et chercheurs en sexologie d'exporter l'ensemble des questions et réponses du forum pour l'analyse statistique et épidémiologique.
-4. **Recherche Globale Temps Réel Connectée (Ctrl + K)** :
-   - Indexation automatique combinant les articles statiques, les articles dynamiques créés par les soignants dans SQLite, les quiz et les questions/réponses.
-5. **Moteur Clinique de Secours Résilient pour Amel (Chatbot IA)** :
-   - Si la clé `GEMINI_API_KEY` n'est pas encore renseignée ou en cas de coupure réseau, Amel bascule automatiquement sur une base de connaissances cliniques d'urgence couvrant la contraception, la loi 58, le dépistage, le vaginisme et les centres ONFP.
-6. **Synthèse Vocale Améliorée (TTS)** :
-   - Utilise le modèle `gemini-2.5-flash-preview-tts` et bascule automatiquement sur l'API native `SpeechSynthesis` du navigateur si aucune clé n'est configurée, sans message d'erreur bloquant.
-7. **Barre de Navigation Mobile Native** :
-   - Navigation ergonomique fixée en bas de l'écran sur mobile pour un accès direct au pouce (Accueil, Articles, Amel IA, Forum, Quiz, Carte).
-8. **Bannière d'Urgence Nationale Permanente** :
-   - Mise en avant directe du numéro vert national gratuit **1899** (violences, écoute 24h/24) et de l'accès aux centres régionaux de l'**ONFP**.
+1. **Bibliothèque Scientifique Enrichie (13 articles trilingues)** :
+   - Articles médicaux illustrés, vidéos YouTube pédagogiques intégrées et références scientifiques complètes (OMS, ONFP, PubMed, Loi Organique n° 58-2017) en Français, Arabe et Anglais.
+2. **Assistant IA Amel avec Rendu Markdown** :
+   - Propulsé par `@google/genai` (`gemini-3.1-flash-lite` avec bascule automatique sur `gemini-4-hydrogen`), avec mise en forme structurée (titres, listes à puces, mise en gras) adaptée à l'arabe RTL et au français/anglais LTR.
+3. **Synthèse Vocale Médicale (TTS)** :
+   - Lecture audio des articles via `gemini-3.8-flash-lite-tts` et bascule automatique sur l'API `SpeechSynthesis` du navigateur si la synthèse serveur est indisponible.
+4. **Espace Praticien Sécurisé côté Serveur** :
+   - Authentification vérifiée côté serveur via la variable `CLINICIAN_PASSCODE` ou via une configuration initiale sécurisée lors de la première connexion.
+   - Protection des routes cliniques (réponses aux questions, gestion des articles, export JSON `/api/export/qa`) par jetons de session signés et révocation à la déconnexion.
+5. **Discrétion, Recherche Globale & Urgence Nationale** :
+   - Bouton d'urgence **Quick Exit** en haut de page, recherche temps réel (`Ctrl + K`), navigation mobile en bas d'écran et bannière permanente avec le numéro vert national **1899** et les centres régionaux de l'**ONFP**.
 
 ---
 
 ## 🛠️ Stack Technique
 
-- **Frontend** : React 19, TypeScript, Tailwind CSS v4 (`@tailwindcss/vite`), Lucide React, Recharts (cartographie et graphiques statistiques), Motion.
+- **Frontend** : React 19, TypeScript, Tailwind CSS v4 (`@tailwindcss/vite`), Lucide React, Recharts, Motion.
 - **Backend** : Node.js, Express 4, `tsx` (développement), `esbuild` (bundle production).
 - **Base de données** : SQLite embarquée via `better-sqlite3` (`data/docsexprime.db` en mode WAL).
-- **Intelligence Artificielle** : Google GenAI SDK (`@google/genai`) — Gemini 2.0 Flash (Chat) & Gemini 2.5 Flash Preview (Text-To-Speech).
+- **Intelligence Artificielle** : Google GenAI SDK (`@google/genai`) — `gemini-3.1-flash-lite`, `gemini-4-hydrogen` et `gemini-3.8-flash-lite-tts`.
 
 ---
 
@@ -41,13 +35,13 @@ Plateforme d'éducation sexuelle clinique et d'accompagnement psychosocial pour 
 - **Node.js** (v18 ou supérieur recommandé)
 
 ### 2. Configuration des variables d'environnement
-Créez un fichier `.env` ou `.env.local` à la racine :
+Créez un fichier `.env` ou `.env.local` à la racine (voir `.env.example`) :
 ```env
-# Clé API Google Gemini (optionnelle pour le mode démo, requise pour l'IA en direct)
+# Clé API Google Gemini (requise pour l'assistant Amel IA et la synthèse vocale Gemini)
 GEMINI_API_KEY=votre_cle_gemini_ici
 
-# Code d'accès pour l'Espace Praticien (défaut : DOCSEXPRIME2026)
-CLINICIAN_PASSCODE=DOCSEXPRIME2026
+# Code d'accès pour l'Espace Praticien (optionnel : si omis, défini lors de la première connexion)
+CLINICIAN_PASSCODE=votre_code_praticien_secret
 ```
 
 ### 3. Lancer en développement
@@ -69,8 +63,7 @@ npm start
 
 ---
 
-## 🔐 Identifiants et Paramètres Démo
+## 📞 Ressources & Partenaires
 
-- **Code d'accès Espace Praticien** : `DOCSEXPRIME2026`
-- **Numéro d'urgence national Tunisie** : `1899` (Numéro vert gratuit 24/7)
+- **Numéro d'urgence national Tunisie** : `1899` (Numéro vert gratuit 24/7 — écoute et protection contre les violences)
 - **Partenaires de santé publique** : ONFP (Office National de la Famille et de la Population) & ADLI.

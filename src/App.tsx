@@ -19,76 +19,218 @@ import {
   Lock,
   Unlock,
   ExternalLink,
-  MapPin
+  MapPin,
+  Eye,
+  EyeOff,
+  GitBranch,
+  Cloud,
+  HardDrive
 } from 'lucide-react';
+import { User as FirebaseUser } from 'firebase/auth';
 import { translations } from './data/translations';
-import { Language } from './types';
+import { Article, DirectoryStructureType, Language } from './types';
 import ArticlesSection from './components/ArticlesSection';
 import AmelChat from './components/AmelChat';
 import ForumQA from './components/ForumQA';
 import QuizSection from './components/QuizSection';
 import ClinicianDashboard from './components/ClinicianDashboard';
 import ResourceMap from './components/ResourceMap';
+import DecisionTreesSection from './components/DecisionTreesSection';
+import GoogleDriveWorkspace from './components/GoogleDriveWorkspace';
+import PWAInstallButton from './components/PWAInstallButton';
+import OfflineIndicator from './components/OfflineIndicator';
 import { articles } from './data/articles';
 import { quizzes } from './data/quizzes';
-import { fetchWithRetry } from './utils/api';
+import { decisionTrees } from './data/decisionTrees';
+import { supportStructures } from './data/directory';
+import { fetchJsonWithRetry } from './utils/api';
+import {
+  clearAccessToken,
+  googleSignIn,
+  initAuth,
+  logout as firebaseLogout,
+  testConnection,
+} from './firebase';
+import { uploadDriveFile } from './services/driveService';
+import {
+  BookmarkRecord,
+  ClinicalNoteRecord,
+  DriveExportLogRecord,
+  ensureUserWorkspace,
+  recordDriveExport,
+  subscribeBookmarks,
+  subscribeDriveExports,
+  subscribeNotes,
+  toggleArticleBookmark,
+  toValidFirestoreId,
+} from './services/workspaceFirestoreService';
 
 export default function App() {
   const [language, setLanguage] = useState<Language>('fr');
   const [userRole, setUserRole] = useState<'youth' | 'pro'>('youth');
-  const [activeTab, setActiveTab] = useState<'home' | 'articles' | 'chat' | 'qa' | 'quizzes' | 'map'>('home');
+  const [activeTab, setActiveTab] = useState<'home' | 'articles' | 'decisions' | 'chat' | 'qa' | 'quizzes' | 'map' | 'cloud'>('home');
+  const [directoryFilterType, setDirectoryFilterType] = useState<DirectoryStructureType | 'all'>('all');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Clinician Authentication & Security State
-  const [isClinicianAuth, setIsClinicianAuth] = useState<boolean>(false);
+  // Clinician Authentication & Security State (token kept in memory only)
+  const [clinicianToken, setClinicianToken] = useState<string | null>(null);
+  const isClinicianAuth = Boolean(clinicianToken);
   const [showAuthModal, setShowAuthModal] = useState(false);
+  const [authStatusLoading, setAuthStatusLoading] = useState(false);
+  const [needsClinicianSetup, setNeedsClinicianSetup] = useState(false);
   const [passcodeInput, setPasscodeInput] = useState('');
+  const [confirmPasscodeInput, setConfirmPasscodeInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
 
-  // Global search and dynamic data states
+  // Global search and dynamic data states (cached locally for offline access)
   const [searchQuery, setSearchQuery] = useState('');
-  const [qaQuestions, setQaQuestions] = useState<any[]>([]);
-  const [allArticles, setAllArticles] = useState<any[]>(articles);
+  const [qaQuestions, setQaQuestions] = useState<any[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = localStorage.getItem('docsexprime_cache_questions');
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed)) return parsed;
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return [];
+  });
+  const [allArticles, setAllArticles] = useState<any[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = localStorage.getItem('docsexprime_cache_articles');
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length >= articles.length) return parsed;
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return articles;
+  });
   const [initialArticleId, setInitialArticleId] = useState<string | null>(null);
   const [initialQuizId, setInitialQuizId] = useState<string | null>(null);
   const [initialQuestionId, setInitialQuestionId] = useState<string | null>(null);
 
+  // Firebase Auth + Firestore Cloud Workspace + Google Drive state
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
+  const [cloudBookmarks, setCloudBookmarks] = useState<BookmarkRecord[]>([]);
+  const [cloudNotes, setCloudNotes] = useState<ClinicalNoteRecord[]>([]);
+  const [cloudDriveExports, setCloudDriveExports] = useState<DriveExportLogRecord[]>([]);
+  const [savingQaToDrive, setSavingQaToDrive] = useState(false);
+  const [qaDriveMessage, setQaDriveMessage] = useState('');
+
+  // Verify Firestore connection on startup and subscribe to Firebase Auth state
+  useEffect(() => {
+    void testConnection();
+    const unsubscribe = initAuth(
+      (user, token) => {
+        setFirebaseUser(user);
+        setDriveAccessToken(token);
+      },
+      () => {
+        setFirebaseUser(null);
+        setDriveAccessToken(null);
+        setCloudBookmarks([]);
+        setCloudNotes([]);
+        setCloudDriveExports([]);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // Ensure user workspace root/private profile exist and attach Firestore listeners when signed in
+  useEffect(() => {
+    if (!firebaseUser) return;
+    let active = true;
+    let unsubBookmarks: (() => void) | undefined;
+    let unsubNotes: (() => void) | undefined;
+    let unsubExports: (() => void) | undefined;
+
+    const uid = toValidFirestoreId(firebaseUser.uid, 'user');
+    void ensureUserWorkspace(firebaseUser, language)
+      .then(() => {
+        if (!active) return;
+        unsubBookmarks = subscribeBookmarks(uid, setCloudBookmarks);
+        unsubNotes = subscribeNotes(uid, setCloudNotes);
+        unsubExports = subscribeDriveExports(uid, setCloudDriveExports);
+      })
+      .catch((err) => {
+        console.error('Workspace initialization failed:', err);
+      });
+
+    return () => {
+      active = false;
+      unsubBookmarks?.();
+      unsubNotes?.();
+      unsubExports?.();
+    };
+  }, [firebaseUser, language]);
+
+  const bookmarkedArticleIds = useMemo(
+    () => new Set(cloudBookmarks.map((b) => b.articleId)),
+    [cloudBookmarks]
+  );
+
   // Fetch all questions for real-time global search index
   useEffect(() => {
+    let isMounted = true;
     const fetchAllQuestions = async () => {
       try {
-        const res = await fetchWithRetry('/api/questions', undefined, 4, 800);
-        if (res.ok) {
-          const data = await res.json();
+        const data = await fetchJsonWithRetry<any[]>('/api/questions', undefined, 4, 800);
+        if (isMounted && Array.isArray(data)) {
           setQaQuestions(data);
+          try {
+            localStorage.setItem('docsexprime_cache_questions', JSON.stringify(data));
+          } catch {
+            // ignore quota errors
+          }
         }
       } catch (err) {
-        console.error("Error fetching questions in App:", err);
+        console.warn("Questions sync waiting for backend:", err);
       }
     };
     fetchAllQuestions();
     const interval = setInterval(fetchAllQuestions, 15000);
-    return () => clearInterval(interval);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
   }, []);
 
   // Fetch dynamic articles from SQLite to include newly published clinician articles
   useEffect(() => {
+    let isMounted = true;
     const fetchAllArticles = async () => {
       try {
-        const res = await fetchWithRetry('/api/articles', undefined, 4, 800);
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data) && data.length > 0) {
-            setAllArticles(data);
+        const data = await fetchJsonWithRetry<any[]>('/api/articles', undefined, 4, 800);
+        if (isMounted && Array.isArray(data) && data.length > 0) {
+          setAllArticles(data);
+          try {
+            localStorage.setItem('docsexprime_cache_articles', JSON.stringify(data));
+          } catch {
+            // ignore quota errors
           }
         }
       } catch (err) {
-        console.error("Error fetching dynamic articles in App:", err);
+        console.warn("Articles sync waiting for backend:", err);
       }
     };
     fetchAllArticles();
     const interval = setInterval(fetchAllArticles, 15000);
-    return () => clearInterval(interval);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
   }, []);
 
   // Keyboard shortcut Ctrl+K to focus search input
@@ -130,11 +272,31 @@ export default function App() {
       return question.includes(query) || answer.includes(query);
     });
 
+    const matchedDecisions = decisionTrees.filter((tree) => {
+      const title = (tree.title[language] || '').toLowerCase();
+      const subtitle = (tree.subtitle[language] || '').toLowerCase();
+      return title.includes(query) || subtitle.includes(query);
+    });
+
+    const matchedStructures = supportStructures.filter((st) => {
+      const name = (st.name[language] || '').toLowerCase();
+      const gov = (st.governorate[language] || '').toLowerCase();
+      const srv = st.services[language].join(' ').toLowerCase();
+      return name.includes(query) || gov.includes(query) || srv.includes(query);
+    });
+
     return {
       articles: matchedArticles,
       quizzes: matchedQuizzes,
       qa: matchedQA,
-      totalCount: matchedArticles.length + matchedQuizzes.length + matchedQA.length
+      decisions: matchedDecisions,
+      structures: matchedStructures,
+      totalCount:
+        matchedArticles.length +
+        matchedQuizzes.length +
+        matchedQA.length +
+        matchedDecisions.length +
+        matchedStructures.length
     };
   }, [searchQuery, language, qaQuestions, allArticles]);
 
@@ -159,9 +321,48 @@ export default function App() {
   const t = translations[language];
 
   // Helper for bottom nav or general tab switching
-  const handleTabChange = (tab: 'home' | 'articles' | 'chat' | 'qa' | 'quizzes' | 'map') => {
+  const handleTabChange = (tab: 'home' | 'articles' | 'decisions' | 'chat' | 'qa' | 'quizzes' | 'map' | 'cloud') => {
     setActiveTab(tab);
     setMobileMenuOpen(false);
+  };
+
+  const handleCloudSignIn = async () => {
+    const result = await googleSignIn();
+    if (result) {
+      setFirebaseUser(result.user);
+      setDriveAccessToken(result.accessToken);
+    }
+  };
+
+  const handleCloudSignOut = async () => {
+    await firebaseLogout();
+    setFirebaseUser(null);
+    setDriveAccessToken(null);
+    setCloudBookmarks([]);
+    setCloudNotes([]);
+    setCloudDriveExports([]);
+  };
+
+  const handleTokenInvalidated = () => {
+    clearAccessToken();
+    setDriveAccessToken(null);
+  };
+
+  const handleToggleBookmark = async (article: Article) => {
+    if (!firebaseUser) {
+      setActiveTab('cloud');
+      return;
+    }
+    const uid = toValidFirestoreId(firebaseUser.uid, 'user');
+    const isBookmarked = bookmarkedArticleIds.has(toValidFirestoreId(article.id, 'article'));
+    await toggleArticleBookmark(uid, article, language, isBookmarked);
+  };
+
+  const handleOpenDirectory = (type?: DirectoryStructureType) => {
+    setDirectoryFilterType(type || 'all');
+    setActiveTab('map');
+    setMobileMenuOpen(false);
+    setSearchQuery('');
   };
 
   // Bouton d'urgence : redirection discrète immédiate
@@ -169,46 +370,274 @@ export default function App() {
     window.location.replace('https://fr.wikipedia.org/wiki/Tunisie');
   };
 
+  const openClinicianAuthModal = async (initialError = '') => {
+    setPasscodeInput('');
+    setConfirmPasscodeInput('');
+    setShowPassword(false);
+    setAuthError(initialError);
+    setShowAuthModal(true);
+    setAuthStatusLoading(true);
+
+    try {
+      const statusData = await fetchJsonWithRetry<{ configured: boolean }>('/api/auth/clinician/status', undefined, 3, 500);
+      setNeedsClinicianSetup(!statusData.configured);
+    } catch {
+      setNeedsClinicianSetup(false);
+    } finally {
+      setAuthStatusLoading(false);
+    }
+  };
+
   const handleSelectProRole = () => {
-    if (isClinicianAuth) {
+    if (clinicianToken) {
       setUserRole('pro');
     } else {
-      setShowAuthModal(true);
+      void openClinicianAuthModal();
     }
+  };
+
+  const handleClinicianUnauthorized = () => {
+    setClinicianToken(null);
+    setUserRole('youth');
+    setActiveTab('home');
+    const expiredMsg =
+      language === 'fr'
+        ? 'Votre session praticien a expiré. Veuillez vous reconnecter.'
+        : language === 'ar'
+        ? 'انتهت صلاحية جلسة الممارس. يرجى إعادة تسجيل الدخول.'
+        : 'Your clinician session has expired. Please sign in again.';
+    void openClinicianAuthModal(expiredMsg);
   };
 
   const handleClinicianLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
 
+    const trimmedPasscode = passcodeInput.trim();
+    if (!trimmedPasscode) {
+      setAuthError(
+        language === 'fr'
+          ? 'Veuillez saisir un code d\'accès.'
+          : language === 'ar'
+          ? 'يرجى إدخال رمز الدخول.'
+          : 'Please enter an access code.'
+      );
+      return;
+    }
+
+    if (needsClinicianSetup) {
+      if (trimmedPasscode.length < 8) {
+        setAuthError(
+          language === 'fr'
+            ? 'Le code doit contenir au moins 8 caractères.'
+            : language === 'ar'
+            ? 'يجب أن يتكون الرمز من 8 أحرف على الأقل.'
+            : 'Access code must be at least 8 characters long.'
+        );
+        return;
+      }
+      if (trimmedPasscode !== confirmPasscodeInput.trim()) {
+        setAuthError(
+          language === 'fr'
+            ? 'Les deux codes ne correspondent pas.'
+            : language === 'ar'
+            ? 'الرمزان غير متطابقين.'
+            : 'The two codes do not match.'
+        );
+        return;
+      }
+    }
+
+    setAuthSubmitting(true);
     try {
-      const res = await fetch('/api/auth/clinician', {
+      const endpoint = needsClinicianSetup ? '/api/auth/clinician/setup' : '/api/auth/clinician';
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: passcodeInput }),
+        body: JSON.stringify({ passcode: trimmedPasscode }),
       });
 
-      const data = await res.json();
-      if (res.ok && data.success) {
-        setIsClinicianAuth(true);
-        sessionStorage.setItem('docsexprime_clinician_auth', 'true');
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && typeof data.token === 'string') {
+        setClinicianToken(data.token);
         setShowAuthModal(false);
         setUserRole('pro');
         setPasscodeInput('');
+        setConfirmPasscodeInput('');
+        setNeedsClinicianSetup(false);
         return;
       }
 
-      setAuthError(data.error || (language === 'fr' ? 'Code d\'accès incorrect' : 'رمز غير صحيح'));
+      if (res.status === 409) {
+        if (data?.needsSetup) {
+          setNeedsClinicianSetup(true);
+        } else if (needsClinicianSetup) {
+          setNeedsClinicianSetup(false);
+        }
+      }
+
+      setAuthError(
+        data.error ||
+          (language === 'fr'
+            ? 'Code d\'accès incorrect.'
+            : language === 'ar'
+            ? 'رمز غير صحيح.'
+            : 'Invalid access code.')
+      );
     } catch {
-      setAuthError(language === 'fr' ? 'Erreur de connexion au service d\'authentification.' : 'خطأ في خدمة المصادقة.');
+      setAuthError(
+        language === 'fr'
+          ? 'Erreur de connexion au service d\'authentification.'
+          : language === 'ar'
+          ? 'خطأ في خدمة المصادقة.'
+          : 'Authentication service connection error.'
+      );
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
-  const handleClinicianLogout = () => {
-    setIsClinicianAuth(false);
-    sessionStorage.removeItem('docsexprime_clinician_auth');
+  const handleClinicianLogout = async () => {
+    const tokenToRevoke = clinicianToken;
+    setClinicianToken(null);
     setUserRole('youth');
     setActiveTab('home');
+    setExportError('');
+
+    if (tokenToRevoke) {
+      try {
+        await fetch('/api/auth/clinician/logout', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${tokenToRevoke}`,
+          },
+        });
+      } catch {
+        // Ignore network errors during logout cleanup
+      }
+    }
+  };
+
+  const handleExportQA = async () => {
+    if (!clinicianToken) {
+      handleClinicianUnauthorized();
+      return;
+    }
+
+    setExportError('');
+    setIsExporting(true);
+    try {
+      const res = await fetch('/api/export/qa', {
+        headers: {
+          'Authorization': `Bearer ${clinicianToken}`,
+        },
+      });
+
+      if (res.status === 401) {
+        handleClinicianUnauthorized();
+        return;
+      }
+
+      if (!res.ok) {
+        throw new Error('Export failed');
+      }
+
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'docsexprime_qa_export.json';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setExportError(
+        language === 'fr'
+          ? 'Impossible d\'exporter les données cliniques.'
+          : language === 'ar'
+          ? 'تعذر تصدير البيانات السريرية.'
+          : 'Unable to export clinical data.'
+      );
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleExportQAToDrive = async () => {
+    if (!clinicianToken) {
+      handleClinicianUnauthorized();
+      return;
+    }
+
+    setExportError('');
+    setQaDriveMessage('');
+    setSavingQaToDrive(true);
+    try {
+      let token = driveAccessToken;
+      let activeUser = firebaseUser;
+      if (!token || !activeUser) {
+        const authRes = await googleSignIn();
+        if (!authRes) throw new Error('Google sign-in cancelled');
+        token = authRes.accessToken;
+        activeUser = authRes.user;
+        setFirebaseUser(activeUser);
+        setDriveAccessToken(token);
+      }
+
+      const res = await fetch('/api/export/qa', {
+        headers: {
+          'Authorization': `Bearer ${clinicianToken}`,
+        },
+      });
+
+      if (res.status === 401) {
+        handleClinicianUnauthorized();
+        return;
+      }
+      if (!res.ok) {
+        throw new Error('Export failed');
+      }
+
+      const jsonText = await res.text();
+      const stamp = new Date().toISOString().slice(0, 10);
+      const fileName = `docsexprime_qa_export_${stamp}.json`;
+      const uploaded = await uploadDriveFile(token, {
+        name: fileName,
+        content: jsonText,
+        mimeType: 'application/json',
+      });
+
+      const uid = toValidFirestoreId(activeUser.uid, 'user');
+      await ensureUserWorkspace(activeUser, language);
+      await recordDriveExport(uid, {
+        driveFileId: uploaded.id,
+        fileName: uploaded.name || fileName,
+        mimeType: uploaded.mimeType || 'application/json',
+        sourceType: 'qa_export',
+        webViewLink: uploaded.webViewLink,
+      });
+
+      setQaDriveMessage(
+        language === 'ar'
+          ? `تم حفظ النسخة الاحتياطية في Google Drive (${uploaded.name})`
+          : language === 'en'
+          ? `Clinical export saved to Google Drive (${uploaded.name})`
+          : `Export clinique sauvegardé sur Google Drive (${uploaded.name})`
+      );
+    } catch (err) {
+      setExportError(
+        err instanceof Error
+          ? err.message
+          : language === 'fr'
+          ? 'Impossible de sauvegarder sur Google Drive.'
+          : language === 'ar'
+          ? 'تعذر الحفظ على Google Drive.'
+          : 'Unable to save to Google Drive.'
+      );
+    } finally {
+      setSavingQaToDrive(false);
+    }
   };
 
   return (
@@ -227,7 +656,7 @@ export default function App() {
           </span>
         </div>
         <span className="text-[10px] text-indigo-400 font-bold hidden lg:block bg-indigo-950/80 px-2 py-0.5 rounded border border-indigo-800/40">
-          v3.0 Mobile
+          v4.0 Mobile
         </span>
       </div>
 
@@ -246,7 +675,7 @@ export default function App() {
                   DocSexprime
                 </span>
                 <span className="text-[10px] bg-indigo-950 text-indigo-400 font-bold px-2 py-0.5 rounded-full border border-indigo-900/30">
-                  v3.0 🇹🇳
+                  v4.0 🇹🇳
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 hidden sm:block">
@@ -256,13 +685,14 @@ export default function App() {
           </div>
 
           {/* Right Controls: Desktop Nav & Lang Switcher */}
-          <div className="flex items-center gap-2.5 sm:gap-4">
-            
+          <div className="flex items-center gap-2 sm:gap-3">
+            <PWAInstallButton language={language} />
+
             {/* Quick Exit Confidentiality Button */}
             <button
               onClick={handleQuickExit}
               title={t.quickExit}
-              className="flex items-center gap-1.5 px-2.5 py-1.5 bg-rose-600/90 hover:bg-rose-700 text-white text-xs font-bold rounded-xl shadow transition-all cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 bg-rose-600/90 hover:bg-rose-700 text-white text-xs font-bold rounded-xl shadow transition-all cursor-pointer whitespace-nowrap shrink-0"
             >
               <ShieldAlert size={14} />
               <span className="hidden sm:inline">{t.quickExit}</span>
@@ -336,6 +766,8 @@ export default function App() {
         </div>
       </header>
 
+      <OfflineIndicator language={language} />
+
       {/* Mobile Drawer Menu */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 top-[65px] bg-[#0F172A] z-30 p-6 flex flex-col gap-6 border-b border-slate-800 md:hidden animate-fade-in text-white">
@@ -358,6 +790,14 @@ export default function App() {
               }`}
             >
               {t.articlesTitle}
+            </button>
+            <button
+              onClick={() => handleTabChange('decisions')}
+              className={`w-full text-left px-4 py-3 rounded-xl font-semibold text-sm transition-all ${
+                activeTab === 'decisions' ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              {t.decisions}
             </button>
             <button
               onClick={() => handleTabChange('chat')}
@@ -390,6 +830,14 @@ export default function App() {
               }`}
             >
               {t.map}
+            </button>
+            <button
+              onClick={() => handleTabChange('cloud')}
+              className={`w-full text-left px-4 py-3 rounded-xl font-semibold text-sm transition-all ${
+                activeTab === 'cloud' ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              {t.cloudDrive}
             </button>
           </div>
         </div>
@@ -552,6 +1000,60 @@ export default function App() {
                         </div>
                       </div>
                     )}
+                    {/* Decision Trees & Directory in Global Search */}
+                    {searchResults.decisions.length > 0 && (
+                      <div className="space-y-2 pt-2 border-t border-slate-100">
+                        <span className="text-[10px] font-extrabold text-indigo-700 uppercase tracking-widest block bg-indigo-50/50 px-2.5 py-1 rounded-md w-fit">
+                          {translations[language].decisions}
+                        </span>
+                        <div className="grid grid-cols-1 gap-1.5">
+                          {searchResults.decisions.map(tree => (
+                            <button
+                              key={tree.id}
+                              onClick={() => handleTabChange('decisions')}
+                              className="w-full text-left p-3 rounded-xl hover:bg-slate-50 border border-transparent hover:border-slate-100 transition-all flex items-center justify-between gap-3 group"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <h5 className="text-xs font-bold text-slate-800 group-hover:text-indigo-600 transition-colors truncate">
+                                  {tree.title[language]}
+                                </h5>
+                                <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                                  {tree.subtitle[language]}
+                                </p>
+                              </div>
+                              <ChevronRight size={14} className="text-slate-400" />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {searchResults.structures.length > 0 && (
+                      <div className="space-y-2 pt-2 border-t border-slate-100">
+                        <span className="text-[10px] font-extrabold text-teal-700 uppercase tracking-widest block bg-teal-50/50 px-2.5 py-1 rounded-md w-fit">
+                          {translations[language].map}
+                        </span>
+                        <div className="grid grid-cols-1 gap-1.5">
+                          {searchResults.structures.slice(0, 4).map(st => (
+                            <button
+                              key={st.id}
+                              onClick={() => handleOpenDirectory(st.type)}
+                              className="w-full text-left p-3 rounded-xl hover:bg-slate-50 border border-transparent hover:border-slate-100 transition-all flex items-center justify-between gap-3 group"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <h5 className="text-xs font-bold text-slate-800 group-hover:text-teal-700 transition-colors truncate">
+                                  {st.name[language]} ({st.governorate[language]})
+                                </h5>
+                                <p className="text-[11px] text-slate-500 mt-0.5 truncate">
+                                  {st.address[language]}
+                                </p>
+                              </div>
+                              <ChevronRight size={14} className="text-slate-400" />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -579,14 +1081,21 @@ export default function App() {
                 <div className="flex flex-wrap gap-3 pt-2">
                   <button
                     onClick={() => handleTabChange('chat')}
-                    className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-all shadow-md shadow-indigo-200"
+                    className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-all shadow-md shadow-indigo-200 cursor-pointer"
                   >
                     <Sparkles size={14} />
                     {t.chat}
                   </button>
                   <button
+                    onClick={() => handleTabChange('decisions')}
+                    className="px-5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-colors shadow-sm cursor-pointer"
+                  >
+                    <GitBranch size={14} />
+                    {t.decisions}
+                  </button>
+                  <button
                     onClick={() => handleTabChange('qa')}
-                    className="px-5 py-2.5 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-colors border border-slate-200 shadow-sm"
+                    className="px-5 py-2.5 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-colors border border-slate-200 shadow-sm cursor-pointer"
                   >
                     <HelpCircle size={14} />
                     {t.anonymousQA}
@@ -630,10 +1139,10 @@ export default function App() {
 
         {/* Navigation Tabs (Desktop only) */}
         {userRole === 'youth' && (
-          <div className="hidden md:flex items-center gap-2 border-b border-slate-200 mb-8 pb-px">
+          <div className="hidden md:flex items-center gap-1 border-b border-slate-200 mb-8 pb-px overflow-x-auto no-scrollbar">
             <button
               onClick={() => handleTabChange('home')}
-              className={`px-5 py-3 text-xs font-bold border-b-2 tracking-wide transition-all ${
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'home'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -643,7 +1152,7 @@ export default function App() {
             </button>
             <button
               onClick={() => handleTabChange('articles')}
-              className={`px-5 py-3 text-xs font-bold border-b-2 tracking-wide transition-all ${
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'articles'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -652,8 +1161,18 @@ export default function App() {
               {t.articlesTitle}
             </button>
             <button
+              onClick={() => handleTabChange('decisions')}
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'decisions'
+                  ? 'border-indigo-600 text-indigo-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              {t.decisions}
+            </button>
+            <button
               onClick={() => handleTabChange('chat')}
-              className={`px-5 py-3 text-xs font-bold border-b-2 tracking-wide transition-all ${
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'chat'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -663,7 +1182,7 @@ export default function App() {
             </button>
             <button
               onClick={() => handleTabChange('qa')}
-              className={`px-5 py-3 text-xs font-bold border-b-2 tracking-wide transition-all ${
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'qa'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -673,7 +1192,7 @@ export default function App() {
             </button>
             <button
               onClick={() => handleTabChange('quizzes')}
-              className={`px-5 py-3 text-xs font-bold border-b-2 tracking-wide transition-all ${
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'quizzes'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -683,13 +1202,24 @@ export default function App() {
             </button>
             <button
               onClick={() => handleTabChange('map')}
-              className={`px-5 py-3 text-xs font-bold border-b-2 tracking-wide transition-all ${
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeTab === 'map'
                   ? 'border-indigo-600 text-indigo-600'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
               {t.map}
+            </button>
+            <button
+              onClick={() => handleTabChange('cloud')}
+              className={`px-4 py-3 text-xs font-bold border-b-2 tracking-wide transition-all whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'cloud'
+                  ? 'border-indigo-600 text-indigo-600'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              <Cloud size={13} />
+              {t.cloudDrive}
             </button>
           </div>
         )}
@@ -703,6 +1233,8 @@ export default function App() {
                   language={language} 
                   initialArticleId={initialArticleId}
                   onClearInitialArticle={() => setInitialArticleId(null)}
+                  bookmarkedArticleIds={bookmarkedArticleIds}
+                  onToggleBookmark={handleToggleBookmark}
                 />
               </div>
             )}
@@ -711,14 +1243,29 @@ export default function App() {
                 language={language} 
                 initialArticleId={initialArticleId}
                 onClearInitialArticle={() => setInitialArticleId(null)}
+                bookmarkedArticleIds={bookmarkedArticleIds}
+                onToggleBookmark={handleToggleBookmark}
               />
             )}
-            {activeTab === 'chat' && <AmelChat language={language} />}
+            {activeTab === 'decisions' && (
+              <DecisionTreesSection
+                language={language}
+                onOpenDirectory={handleOpenDirectory}
+                onOpenAmelChat={() => handleTabChange('chat')}
+              />
+            )}
+            {activeTab === 'chat' && (
+              <AmelChat
+                language={language}
+                onOpenDirectory={handleOpenDirectory}
+              />
+            )}
             {activeTab === 'qa' && (
               <ForumQA 
                 language={language} 
                 initialQuestionId={initialQuestionId}
                 onClearInitialQuestion={() => setInitialQuestionId(null)}
+                onOpenDirectory={handleOpenDirectory}
               />
             )}
             {activeTab === 'quizzes' && (
@@ -728,12 +1275,31 @@ export default function App() {
                 onClearInitialQuiz={() => setInitialQuizId(null)}
               />
             )}
-            {activeTab === 'map' && <ResourceMap language={language} />}
+            {activeTab === 'map' && (
+              <ResourceMap
+                language={language}
+                initialFilterType={directoryFilterType}
+              />
+            )}
+            {activeTab === 'cloud' && (
+              <GoogleDriveWorkspace
+                language={language}
+                user={firebaseUser}
+                accessToken={driveAccessToken}
+                bookmarks={cloudBookmarks}
+                notes={cloudNotes}
+                driveExports={cloudDriveExports}
+                onSignIn={handleCloudSignIn}
+                onSignOut={handleCloudSignOut}
+                onTokenInvalidated={handleTokenInvalidated}
+                onOpenArticle={handleSelectArticle}
+              />
+            )}
           </div>
         )}
 
         {/* Clinician Dashboard (Visible only to Pro) */}
-        {userRole === 'pro' && (
+        {userRole === 'pro' && clinicianToken && (
           <div className="space-y-6">
             <div className="bg-white border border-slate-200 p-6 rounded-2xl shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
               <div>
@@ -750,17 +1316,38 @@ export default function App() {
                 <p className="text-xs text-slate-500 mt-1">
                   {t.clinicianPortalDesc}
                 </p>
+                {exportError && (
+                  <p className="text-xs text-rose-600 font-medium mt-2">{exportError}</p>
+                )}
+                {qaDriveMessage && (
+                  <p className="text-xs text-emerald-700 font-medium mt-2">{qaDriveMessage}</p>
+                )}
               </div>
 
-              <div className="flex items-center gap-2">
-                <a
-                  href="/api/export/qa"
-                  download="docsexprime_qa_export.json"
-                  className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm cursor-pointer"
-                >
-                  {t.exportData}
-                </a>
+              <div className="flex flex-wrap items-center gap-2">
                 <button
+                  type="button"
+                  onClick={() => void handleExportQAToDrive()}
+                  disabled={savingQaToDrive}
+                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm cursor-pointer disabled:opacity-60"
+                >
+                  <HardDrive size={13} />
+                  {savingQaToDrive
+                    ? (language === 'fr' ? 'Envoi Drive...' : language === 'ar' ? 'جاري الرفع...' : 'Saving...')
+                    : (language === 'fr' ? 'Sauver sur Drive' : language === 'ar' ? 'حفظ في Drive' : 'Save to Drive')}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportQA}
+                  disabled={isExporting}
+                  className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm cursor-pointer disabled:opacity-60"
+                >
+                  {isExporting
+                    ? (language === 'fr' ? 'Export...' : language === 'ar' ? 'جاري التصدير...' : 'Exporting...')
+                    : t.exportData}
+                </button>
+                <button
+                  type="button"
                   onClick={handleClinicianLogout}
                   className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
                 >
@@ -770,7 +1357,11 @@ export default function App() {
               </div>
             </div>
 
-            <ClinicianDashboard language={language} />
+            <ClinicianDashboard
+              language={language}
+              clinicianToken={clinicianToken}
+              onUnauthorized={handleClinicianUnauthorized}
+            />
           </div>
         )}
 
@@ -783,9 +1374,18 @@ export default function App() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-emerald-700">
                 <Lock size={20} />
-                <h3 className="font-bold text-base text-slate-900">{t.authModalTitle}</h3>
+                <h3 className="font-bold text-base text-slate-900">
+                  {needsClinicianSetup
+                    ? (language === 'fr'
+                        ? 'Configuration Initiale Praticien'
+                        : language === 'ar'
+                        ? 'الإعداد الأولي لفضاء المهنيين'
+                        : 'Initial Clinician Passcode Setup')
+                    : t.authModalTitle}
+                </h3>
               </div>
               <button
+                type="button"
                 onClick={() => setShowAuthModal(false)}
                 className="text-slate-400 hover:text-slate-600 p-1"
               >
@@ -794,121 +1394,185 @@ export default function App() {
             </div>
             
             <p className="text-xs text-slate-600 leading-relaxed">
-              {t.authModalDesc}
+              {needsClinicianSetup
+                ? (language === 'fr'
+                    ? 'Aucun code praticien n\'est encore défini. Choisissez un code d\'accès confidentiel (minimum 8 caractères) pour sécuriser l\'espace professionnel.'
+                    : language === 'ar'
+                    ? 'لم يتم تعيين رمز دخول مهني بعد. اختر رمزاً سرياً (8 أحرف على الأقل) لحماية فضاء المهنيين.'
+                    : 'No clinician passcode is configured yet. Choose a confidential passcode (minimum 8 characters) to secure the professional portal.')
+                : t.authModalDesc}
             </p>
 
-            <form onSubmit={handleClinicianLogin} className="space-y-3">
-              <div>
-                <input
-                  type="password"
-                  value={passcodeInput}
-                  onChange={(e) => setPasscodeInput(e.target.value)}
-                  placeholder={t.authPasscodePlaceholder}
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono"
-                  autoFocus
-                />
-                <span className="text-[10px] text-slate-400 mt-1 block">
-                  Code praticien démo : <code className="font-bold text-slate-600">DOCSEXPRIME2026</code>
-                </span>
+            {authStatusLoading ? (
+              <div className="py-6 text-center text-xs text-slate-500">
+                {language === 'fr'
+                  ? 'Vérification du service d\'authentification...'
+                  : language === 'ar'
+                  ? 'جاري التحقق من خدمة المصادقة...'
+                  : 'Checking authentication status...'}
               </div>
+            ) : (
+              <form onSubmit={handleClinicianLogin} className="space-y-3">
+                <div className="space-y-2.5">
+                  <div className="relative">
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      value={passcodeInput}
+                      onChange={(e) => setPasscodeInput(e.target.value)}
+                      placeholder={
+                        needsClinicianSetup
+                          ? (language === 'fr'
+                              ? 'Nouveau code (min. 8 caractères)'
+                              : language === 'ar'
+                              ? 'رمز دخول جديد (8 أحرف على الأقل)'
+                              : 'New access code (min. 8 chars)')
+                          : t.authPasscodePlaceholder
+                      }
+                      className="w-full pl-4 pr-11 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono tracking-wider"
+                      autoFocus
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                      title={showPassword ? "Masquer le mot de passe" : "Afficher le mot de passe"}
+                    >
+                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
 
-              {authError && (
-                <p className="text-xs text-rose-600 font-medium">{authError}</p>
-              )}
+                  {needsClinicianSetup && (
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      value={confirmPasscodeInput}
+                      onChange={(e) => setConfirmPasscodeInput(e.target.value)}
+                      placeholder={
+                        language === 'fr'
+                          ? 'Confirmer le code d\'accès'
+                          : language === 'ar'
+                          ? 'تأكيد رمز الدخول'
+                          : 'Confirm access code'
+                      }
+                      className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500 font-mono tracking-wider"
+                    />
+                  )}
+                </div>
 
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowAuthModal(false)}
-                  className="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors"
-                >
-                  Annuler
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-md transition-colors"
-                >
-                  {t.authUnlock}
-                </button>
-              </div>
-            </form>
+                {authError && (
+                  <p className="text-xs text-rose-600 font-medium">{authError}</p>
+                )}
+
+                <div className="flex items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAuthModal(false)}
+                    className="flex-1 px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 transition-colors"
+                  >
+                    {language === 'fr' ? 'Annuler' : language === 'ar' ? 'إلغاء' : 'Cancel'}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={authSubmitting}
+                    className="flex-1 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-md transition-colors disabled:opacity-60"
+                  >
+                    {authSubmitting
+                      ? (language === 'fr' ? 'Vérification...' : language === 'ar' ? 'جاري التحقق...' : 'Verifying...')
+                      : needsClinicianSetup
+                      ? (language === 'fr' ? 'Définir et accéder' : language === 'ar' ? 'تعيين والدخول' : 'Set & Unlock')
+                      : t.authUnlock}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}
 
       {/* Mobile Native Bottom Navigation Bar */}
       {userRole === 'youth' && (
-        <nav className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 md:hidden flex items-center justify-around py-2 px-1 shadow-[0_-4px_20px_rgba(0,0,0,0.06)]">
+        <nav className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 md:hidden flex items-center justify-around py-1.5 px-1 shadow-[0_-4px_20px_rgba(0,0,0,0.06)]">
           <button
             onClick={() => handleTabChange('home')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all ${
+            className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all ${
               activeTab === 'home' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
             }`}
           >
             <div className={`p-1 rounded-lg ${activeTab === 'home' ? 'bg-indigo-50' : ''}`}>
-              <Heart size={18} />
+              <Heart size={17} />
             </div>
-            <span className="text-[10px]">{t.home}</span>
+            <span className="text-[10px] whitespace-nowrap">{t.home}</span>
           </button>
 
           <button
             onClick={() => handleTabChange('articles')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all ${
+            className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all ${
               activeTab === 'articles' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
             }`}
           >
             <div className={`p-1 rounded-lg ${activeTab === 'articles' ? 'bg-indigo-50' : ''}`}>
-              <BookOpen size={18} />
+              <BookOpen size={17} />
             </div>
-            <span className="text-[10px]">{t.articlesTitle}</span>
+            <span className="text-[10px] whitespace-nowrap">{t.articlesTitle.split(' ')[0]}</span>
+          </button>
+
+          <button
+            onClick={() => handleTabChange('decisions')}
+            className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all ${
+              activeTab === 'decisions' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
+            }`}
+          >
+            <div className={`p-1 rounded-lg ${activeTab === 'decisions' ? 'bg-indigo-50' : ''}`}>
+              <GitBranch size={17} />
+            </div>
+            <span className="text-[10px] whitespace-nowrap">{language === 'ar' ? 'مسارات' : language === 'en' ? 'Guides' : 'Conseils'}</span>
           </button>
 
           <button
             onClick={() => handleTabChange('chat')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all ${
+            className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all ${
               activeTab === 'chat' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
             }`}
           >
             <div className={`p-1 rounded-lg ${activeTab === 'chat' ? 'bg-indigo-50' : ''}`}>
-              <Sparkles size={18} />
+              <Sparkles size={17} />
             </div>
-            <span className="text-[10px]">Amel IA</span>
+            <span className="text-[10px] whitespace-nowrap">Amel IA</span>
           </button>
 
           <button
             onClick={() => handleTabChange('qa')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all ${
+            className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all ${
               activeTab === 'qa' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
             }`}
           >
             <div className={`p-1 rounded-lg ${activeTab === 'qa' ? 'bg-indigo-50' : ''}`}>
-              <MessageSquare size={18} />
+              <MessageSquare size={17} />
             </div>
-            <span className="text-[10px]">{t.qa}</span>
-          </button>
-
-          <button
-            onClick={() => handleTabChange('quizzes')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all ${
-              activeTab === 'quizzes' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
-            }`}
-          >
-            <div className={`p-1 rounded-lg ${activeTab === 'quizzes' ? 'bg-indigo-50' : ''}`}>
-              <CheckSquare size={18} />
-            </div>
-            <span className="text-[10px]">{t.quizzes}</span>
+            <span className="text-[10px] whitespace-nowrap">{language === 'ar' ? 'سؤال' : 'Q/R'}</span>
           </button>
 
           <button
             onClick={() => handleTabChange('map')}
-            className={`flex flex-col items-center gap-1 py-1 px-2.5 rounded-xl transition-all ${
+            className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all ${
               activeTab === 'map' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
             }`}
           >
             <div className={`p-1 rounded-lg ${activeTab === 'map' ? 'bg-indigo-50' : ''}`}>
-              <MapPin size={18} />
+              <MapPin size={17} />
             </div>
-            <span className="text-[10px]">{t.map}</span>
+            <span className="text-[10px] whitespace-nowrap">{language === 'ar' ? 'المراكز' : language === 'en' ? 'Centers' : 'Centres'}</span>
+          </button>
+
+          <button
+            onClick={() => handleTabChange('cloud')}
+            className={`flex flex-col items-center gap-0.5 py-1 px-2 rounded-xl transition-all ${
+              activeTab === 'cloud' ? 'text-indigo-600 font-bold' : 'text-slate-400 hover:text-slate-700'
+            }`}
+          >
+            <div className={`p-1 rounded-lg ${activeTab === 'cloud' ? 'bg-indigo-50' : ''}`}>
+              <Cloud size={17} />
+            </div>
+            <span className="text-[10px] whitespace-nowrap">Drive</span>
           </button>
         </nav>
       )}
@@ -918,7 +1582,7 @@ export default function App() {
         <div className="max-w-7xl mx-auto space-y-6">
           <div className="flex flex-col md:flex-row md:justify-between items-start md:items-center gap-4">
             <div>
-              <p className="font-bold text-slate-800 text-sm">DocSexprime Tunisie v3.0</p>
+              <p className="font-bold text-slate-800 text-sm">DocSexprime Tunisie v4.0</p>
               <p className="mt-1">{t.headerDesc}</p>
             </div>
             <div className="flex gap-4">

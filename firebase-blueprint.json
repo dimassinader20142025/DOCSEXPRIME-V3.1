@@ -1,0 +1,240 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Minimal non-PII user workspace profile stored under /users/{userId}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Authentication user UID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name of the authenticated user."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "enum": ["fr", "ar", "en"],
+          "description": "Preferred interface language."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": ["uid", "displayName", "preferredLanguage", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII record for the user under /users/{userId}/private/{docId}.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Owner Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified Google account email address."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "Bookmark": {
+      "title": "Bookmark",
+      "description": "Saved favorite clinical article or guide synced to the user's cloud workspace.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Owner Firebase Auth UID."
+        },
+        "articleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifier of the bookmarked clinical article."
+        },
+        "articleTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240,
+          "description": "Title snapshot of the bookmarked article."
+        },
+        "rubricId": {
+          "type": "string",
+          "enum": ["body", "relations", "standards", "protection", "abuse", "mental_health"],
+          "description": "Rubric identifier."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when bookmarked."
+        }
+      },
+      "required": ["userId", "articleId", "articleTitle", "rubricId", "createdAt"]
+    },
+    "ClinicalNote": {
+      "title": "ClinicalNote",
+      "description": "Personal reflection or clinician consultation note stored in Firestore and exportable to Google Drive.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Note title."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10000,
+          "description": "Note body text."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["personal", "consultation", "summary"],
+          "description": "Note classification."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["fr", "ar", "en"],
+          "description": "Language of the note."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "synced", "archived"],
+          "description": "Lifecycle status of the note; archived locks further non-admin edits."
+        },
+        "driveFileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Optional linked Google Drive file ID."
+        },
+        "driveWebViewLink": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Optional Google Drive webViewLink URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["userId", "title", "content", "category", "language", "status", "createdAt", "updatedAt"]
+    },
+    "DriveExportRecord": {
+      "title": "DriveExportRecord",
+      "description": "History entry tracking a clinical document or backup saved to Google Drive.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Owner Firebase Auth UID."
+        },
+        "driveFileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Google Drive file identifier."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Exported file name in Google Drive."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 150,
+          "description": "MIME type of the Drive file."
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["note", "article", "qa_export", "clinical_guide"],
+          "description": "Source type inside DocSexprime."
+        },
+        "webViewLink": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Optional Google Drive link."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of export."
+        }
+      },
+      "required": ["userId", "driveFileId", "fileName", "mimeType", "sourceType", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-scoped workspace root document (non-PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII document storing verified user email."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/Bookmark" },
+      "description": "User's bookmarked clinical articles."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/ClinicalNote" },
+      "description": "User's personal/clinical notes with optional Google Drive sync metadata."
+    },
+    "/users/{userId}/driveExports/{exportId}": {
+      "schema": { "$ref": "#/entities/DriveExportRecord" },
+      "description": "User's history of Google Drive backups and exports."
+    }
+  }
+}

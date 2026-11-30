@@ -1,0 +1,295 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isEmailVerified() && (
+        request.auth.token.email == 'dimassinader2014@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function userRootExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        || existsAfter(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Helpers (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.preferredLanguage in ['fr', 'ar', 'en']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == userId
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBookmark(data, userId) {
+      return data.keys().hasAll(['userId', 'articleId', 'articleTitle', 'rubricId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'articleId', 'articleTitle', 'rubricId', 'createdAt'])
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId == userId
+        && isValidId(data.articleId)
+        && data.articleTitle is string
+        && data.articleTitle.size() >= 1
+        && data.articleTitle.size() <= 240
+        && data.rubricId in ['body', 'relations', 'standards', 'protection', 'abuse', 'mental_health']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidClinicalNote(data, userId) {
+      return data.keys().hasAll(['userId', 'title', 'content', 'category', 'language', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'title', 'content', 'category', 'language', 'status', 'driveFileId', 'driveWebViewLink', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 200
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 10000
+        && data.category in ['personal', 'consultation', 'summary']
+        && data.language in ['fr', 'ar', 'en']
+        && data.status in ['draft', 'synced', 'archived']
+        && (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() >= 1 && data.driveFileId.size() <= 256))
+        && (!('driveWebViewLink' in data) || (data.driveWebViewLink is string && data.driveWebViewLink.size() >= 1 && data.driveWebViewLink.size() <= 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDriveExportRecord(data, userId) {
+      return data.keys().hasAll(['userId', 'driveFileId', 'fileName', 'mimeType', 'sourceType', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'driveFileId', 'fileName', 'mimeType', 'sourceType', 'webViewLink', 'createdAt'])
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId == userId
+        && data.driveFileId is string
+        && data.driveFileId.size() >= 1
+        && data.driveFileId.size() <= 256
+        && data.fileName is string
+        && data.fileName.size() >= 1
+        && data.fileName.size() <= 256
+        && data.mimeType is string
+        && data.mimeType.size() >= 1
+        && data.mimeType.size() <= 150
+        && data.sourceType in ['note', 'article', 'qa_export', 'clinical_guide']
+        && (!('webViewLink' in data) || (data.webViewLink is string && data.webViewLink.size() >= 1 && data.webViewLink.size() <= 512))
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Admin Registry (Read-only self check; managed out-of-band)
+    // -------------------------------------------------------------------------
+    match /admins/{adminId} {
+      allow get: if isEmailVerified() && isValidId(adminId) && request.auth.uid == adminId;
+      allow list, create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // User Workspace Root (Non-PII)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+
+      allow create: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isOwner(userId) || isAdmin());
+
+      allow update: if isEmailVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredLanguage', 'updatedAt']))
+        );
+
+      allow delete: if isEmailVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // -----------------------------------------------------------------------
+      // Isolated PII Subcollection (/users/{userId}/private/{docId})
+      // -----------------------------------------------------------------------
+      match /private/{docId} {
+        allow get: if isEmailVerified() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isEmailVerified() && existing().uid == request.auth.uid;
+
+        allow create: if isEmailVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && docId == 'profile'
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userRootExists(userId)
+          && (isOwner(userId) || isAdmin());
+
+        allow update: if isEmailVerified()
+          && isValidId(userId)
+          && isValidId(docId)
+          && isValidUserPrivateInfo(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && userRootExists(userId)
+          && (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']))
+          );
+
+        allow delete: if isEmailVerified() && isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+      }
+
+      // -----------------------------------------------------------------------
+      // Bookmarks Subcollection (/users/{userId}/bookmarks/{bookmarkId})
+      // -----------------------------------------------------------------------
+      match /bookmarks/{bookmarkId} {
+        allow get: if isValidId(userId) && isValidId(bookmarkId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+        allow create: if isEmailVerified()
+          && isValidId(userId)
+          && isValidId(bookmarkId)
+          && isValidBookmark(incoming(), userId)
+          && incoming().createdAt == request.time
+          && userRootExists(userId)
+          && (isOwner(userId) || isAdmin());
+
+        allow update: if false;
+
+        allow delete: if isEmailVerified() && isValidId(userId) && isValidId(bookmarkId) && (isOwner(userId) || isAdmin());
+      }
+
+      // -----------------------------------------------------------------------
+      // Clinical & Personal Notes (/users/{userId}/notes/{noteId})
+      // -----------------------------------------------------------------------
+      match /notes/{noteId} {
+        allow get: if isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+        allow create: if isEmailVerified()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidClinicalNote(incoming(), userId)
+          && incoming().status == 'draft'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userRootExists(userId)
+          && (isOwner(userId) || isAdmin());
+
+        allow update: if isEmailVerified()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isValidClinicalNote(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && userRootExists(userId)
+          && (
+            isAdmin() ||
+            (
+              isOwner(userId)
+              && existing().status != 'archived'
+              && (
+                // Action: Edit content
+                incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'category', 'language', 'updatedAt'])
+                ||
+                // Action: Link Google Drive sync
+                (incoming().status == 'synced' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'driveFileId', 'driveWebViewLink', 'updatedAt']))
+                ||
+                // Action: Archive (terminal state)
+                (incoming().status == 'archived' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+              )
+            )
+          );
+
+        allow delete: if isEmailVerified() && isValidId(userId) && isValidId(noteId) && (isOwner(userId) || isAdmin());
+      }
+
+      // -----------------------------------------------------------------------
+      // Google Drive Export History (/users/{userId}/driveExports/{exportId})
+      // -----------------------------------------------------------------------
+      match /driveExports/{exportId} {
+        allow get: if isValidId(userId) && isValidId(exportId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+        allow create: if isEmailVerified()
+          && isValidId(userId)
+          && isValidId(exportId)
+          && isValidDriveExportRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && userRootExists(userId)
+          && (isOwner(userId) || isAdmin());
+
+        allow update: if false;
+
+        allow delete: if isEmailVerified() && isValidId(userId) && isValidId(exportId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}

@@ -2,8 +2,8 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 
-// Assure que le dossier data/ existe
-const DATA_DIR = path.join(process.cwd(), 'data');
+// Assure que le dossier data/ existe (configurable via DATA_DIR pour Cloud Run)
+const DATA_DIR = process.env.DATA_DIR?.trim() || path.join(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
@@ -48,6 +48,12 @@ db.exec(`
     "references" TEXT,
     scientific  INTEGER DEFAULT 0,
     created_at  TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS clinician_config (
+    id            TEXT PRIMARY KEY,
+    passcode_hash TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
   );
 
   CREATE INDEX IF NOT EXISTS idx_questions_created ON questions(created_at DESC);
@@ -121,6 +127,25 @@ export function insertArticle(a: DBArticle) {
 
 export function deleteArticle(id: string): boolean {
   const info = db.prepare(`DELETE FROM articles WHERE id = @id`).run({ id });
+  return info.changes > 0;
+}
+
+// ─── Helpers Configuration Praticien ──────────────────────────────────────────
+
+export function getClinicianPasscodeHash(): string | null {
+  const row = db
+    .prepare(`SELECT passcode_hash FROM clinician_config WHERE id = 'primary'`)
+    .get() as { passcode_hash?: string } | undefined;
+  return row?.passcode_hash ?? null;
+}
+
+export function claimClinicianPasscodeHash(passcodeHash: string, updatedAt: string): boolean {
+  const info = db
+    .prepare(`
+      INSERT OR IGNORE INTO clinician_config (id, passcode_hash, updated_at)
+      VALUES ('primary', @passcodeHash, @updatedAt)
+    `)
+    .run({ passcodeHash, updatedAt });
   return info.changes > 0;
 }
 

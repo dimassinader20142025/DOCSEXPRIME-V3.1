@@ -1,0 +1,13 @@
+node_modules
+dist
+data
+.git
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.vscode
+.github
+tunnel-watch.ps1
+lancer.bat

@@ -43,6 +43,7 @@ export interface TranslationSet {
   chat: string;
   qa: string;
   quizzes: string;
+  decisions: string;
   map: string;
   quickExit: string;
   bookmarks: string;
@@ -52,9 +53,10 @@ export interface TranslationSet {
   authUnlock: string;
   authLock: string;
   exportData: string;
+  cloudDrive: string;
 }
 
-export type RubricId = 'body' | 'relations' | 'standards' | 'protection' | 'abuse';
+export type RubricId = 'body' | 'relations' | 'standards' | 'protection' | 'abuse' | 'mental_health';
 
 export interface Rubric {
   id: RubricId;
@@ -102,9 +104,95 @@ export interface QuizQuestion {
   explanation: Record<Language, string>; // Medical clinical sexology explanation
 }
 
+// ─── Annuaire géolocalisé de structures accueillantes ─────────────────────────
+export type DirectoryStructureType =
+  | 'clinic'
+  | 'screening'
+  | 'youth_support'
+  | 'crisis_shelter'
+  | 'mental_health';
+
+export interface SupportStructure {
+  id: string;
+  name: Record<Language, string>;
+  type: DirectoryStructureType;
+  governorate: Record<Language, string>;
+  address: Record<Language, string>;
+  phone: string;
+  services: Record<Language, string[]>;
+  hours: Record<Language, string>;
+  lat: number;
+  lng: number;
+  youthFriendly: boolean;
+  freeOfCharge: boolean;
+  anonymous: boolean;
+  emergency24h?: boolean;
+}
+
+// ─── Arbres décisionnels ("Que faire si...") ──────────────────────────────────
+export type DecisionUrgencyLevel = 'routine' | 'priority' | 'emergency';
+
+export interface DecisionOption {
+  label: Record<Language, string>;
+  nextNodeId: string;
+}
+
+export interface DecisionNode {
+  id: string;
+  question?: Record<Language, string>;
+  helperText?: Record<Language, string>;
+  options?: DecisionOption[];
+  // Terminal outcome node properties
+  isOutcome?: boolean;
+  urgency?: DecisionUrgencyLevel;
+  outcomeTitle?: Record<Language, string>;
+  outcomeSummary?: Record<Language, string>;
+  actionSteps?: Record<Language, string[]>;
+  recommendedStructureType?: DirectoryStructureType;
+  showEmergency1899?: boolean;
+}
+
+export interface DecisionTree {
+  id: string;
+  category: 'contraception' | 'sti' | 'pregnancy' | 'safety';
+  title: Record<Language, string>;
+  subtitle: Record<Language, string>;
+  estimatedTime: Record<Language, string>;
+  rootNodeId: string;
+  nodes: Record<string, DecisionNode>;
+}
+
+// ─── Espace Pro : Fiches et Guides de Consultation ────────────────────────────
+export type ClinicalGuideCategory = 'anamnesis' | 'protocol' | 'legal' | 'counseling';
+
+export interface ClinicalGuide {
+  id: string;
+  category: ClinicalGuideCategory;
+  title: Record<Language, string>;
+  objective: Record<Language, string>;
+  targetAudience: Record<Language, string>;
+  consultationSteps: Record<Language, string[]>;
+  keyQuestions: Record<Language, string[]>;
+  redFlags: Record<Language, string[]>;
+  legalAndReferral: Record<Language, string>;
+  references: string;
+}
+
+// ─── Protocole Crise / Violence (Ligne 1899) ──────────────────────────────────
+export type CrisisCategory = 'sexual_violence' | 'digital_blackmail' | 'self_harm_distress';
+
+export interface CrisisDetectionResult {
+  triggered: boolean;
+  category: CrisisCategory | null;
+  severity: 'critical' | 'urgent' | null;
+  matchedSignals: string[];
+}
+
 export interface ChatMessage {
   id: string;
   sender: 'user' | 'assistant';
   text: string;
   timestamp: string;
+  isError?: boolean;
+  crisisProtocol?: CrisisDetectionResult;
 }

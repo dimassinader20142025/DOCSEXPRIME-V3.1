@@ -2,19 +2,28 @@ import React, { useState, useEffect } from 'react';
 import { HelpCircle, AlertCircle, CheckSquare, MessageSquare, Clipboard, BookOpen, Shield, Play, Pause, Square, Volume2, Sparkles, VolumeX } from 'lucide-react';
 import { QAPair, Language } from '../types';
 import ArticlesManagementDashboard from './ArticlesManagementDashboard';
-import { fetchWithRetry } from '../utils/api';
+import ClinicalGuidesLibrary from './ClinicalGuidesLibrary';
+import { fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
 
 interface ClinicianDashboardProps {
   language: Language;
+  clinicianToken: string;
+  onUnauthorized?: () => void;
 }
 
-export default function ClinicianDashboard({ language }: ClinicianDashboardProps) {
+export default function ClinicianDashboard({
+  language,
+  clinicianToken,
+  onUnauthorized,
+}: ClinicianDashboardProps) {
   const [questions, setQuestions] = useState<QAPair[]>([]);
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(null);
   const [answerText, setAnswerText] = useState('');
   const [clinicalNote, setClinicalNote] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [speechNotice, setSpeechNotice] = useState<string | null>(null);
 
   // TTS State variables
   const [isPlaying, setIsPlaying] = useState(false);
@@ -64,10 +73,13 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
   };
 
   const speakSummary = () => {
+    setSpeechNotice(null);
     if (typeof window === 'undefined' || !window.speechSynthesis) {
-      alert(language === 'fr' 
+      setSpeechNotice(language === 'fr' 
         ? "Votre navigateur ne supporte pas la synthèse vocale." 
-        : "متصفحك لا يدعم توليد الصوت.");
+        : language === 'ar'
+        ? "متصفحك لا يدعم توليد الصوت."
+        : "Your browser does not support speech synthesis.");
       return;
     }
 
@@ -159,19 +171,18 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
 
   const fetchQuestions = async () => {
     try {
-      const response = await fetchWithRetry('/api/questions', undefined, 4, 800);
-      if (response.ok) {
-        const data = await response.json();
+      const data = await fetchJsonWithRetry<QAPair[]>('/api/questions', undefined, 4, 800);
+      if (Array.isArray(data)) {
         setQuestions(data);
       }
     } catch (err) {
-      console.error("Error fetching questions:", err);
+      console.warn("Error syncing questions in ClinicianDashboard:", err);
     }
   };
 
   useEffect(() => {
     fetchQuestions();
-    const interval = setInterval(fetchQuestions, 10000); // slightly increase interval to lower load
+    const interval = setInterval(fetchQuestions, 10000);
     return () => clearInterval(interval);
   }, []);
 
@@ -181,36 +192,48 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
 
     setIsSubmitting(true);
     setError(null);
+    setSuccessMessage(null);
 
     try {
       const response = await fetch(`/api/questions/${selectedQuestionId}/answer`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${clinicianToken}`,
+        },
         body: JSON.stringify({
           answer: answerText,
           clinicalNote: clinicalNote || undefined
         })
       });
 
+      if (response.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+
       if (response.ok) {
         setAnswerText('');
         setClinicalNote('');
         setSelectedQuestionId(null);
         await fetchQuestions();
-        alert(language === 'fr' 
+        setSuccessMessage(language === 'fr' 
           ? "Réponse publiée en temps réel avec succès !" 
-          : "تم نشر الإجابة بنجاح وفي الوقت الحقيقي!");
+          : language === 'ar'
+          ? "تم نشر الإجابة بنجاح وفي الوقت الحقيقي!"
+          : "Answer published successfully in real time!");
       } else {
-        throw new Error('Failed to publish answer');
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to publish answer');
       }
-    } catch (err) {
-      setError(language === 'fr' ? "Erreur de publication." : "فشل النشر.");
+    } catch (err: any) {
+      setError(err?.message || (language === 'fr' ? "Erreur de publication." : "فشل النشر."));
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const [activeDashboardTab, setActiveDashboardTab] = useState<'qa' | 'articles'>('qa');
+  const [activeDashboardTab, setActiveDashboardTab] = useState<'qa' | 'articles' | 'guides'>('qa');
 
   const unansweredQuestions = questions.filter(q => !q.answer);
   const selectedQuestion = questions.find(q => q.id === selectedQuestionId);
@@ -218,28 +241,39 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
   return (
     <div className="space-y-6">
       {/* Clinician Dashboard Tab Header */}
-      <div className="flex gap-4 border-b border-slate-200 pb-px">
+      <div className="flex flex-wrap gap-4 border-b border-slate-200 pb-px">
         <button
           onClick={() => setActiveDashboardTab('qa')}
-          className={`pb-3 px-1 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer flex items-center gap-1.5 ${
+          className={`pb-3 px-1 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
             activeDashboardTab === 'qa'
               ? 'border-indigo-600 text-indigo-600'
               : 'border-transparent text-slate-400 hover:text-slate-700'
           }`}
         >
           <MessageSquare size={14} />
-          {language === 'fr' ? 'Questions & Réponses Forum' : 'الأسئلة والأجوبة للمنتدى'}
+          {language === 'fr' ? 'Questions & Réponses Forum' : language === 'ar' ? 'الأسئلة والأجوبة للمنتدى' : 'Q&A Forum'}
+        </button>
+        <button
+          onClick={() => setActiveDashboardTab('guides')}
+          className={`pb-3 px-1 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+            activeDashboardTab === 'guides'
+              ? 'border-indigo-600 text-indigo-600'
+              : 'border-transparent text-slate-400 hover:text-slate-700'
+          }`}
+        >
+          <Clipboard size={14} />
+          {language === 'fr' ? 'Fiches & Guides Cliniques' : language === 'ar' ? 'بطاقات وأدلة العيادة' : 'Clinical Sheets & Guides'}
         </button>
         <button
           onClick={() => setActiveDashboardTab('articles')}
-          className={`pb-3 px-1 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer flex items-center gap-1.5 ${
+          className={`pb-3 px-1 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
             activeDashboardTab === 'articles'
               ? 'border-indigo-600 text-indigo-600'
               : 'border-transparent text-slate-400 hover:text-slate-700'
           }`}
         >
           <BookOpen size={14} />
-          {language === 'fr' ? 'Gestion des Articles Cliniques' : 'إدارة المقالات العلمية'}
+          {language === 'fr' ? 'Gestion des Articles Cliniques' : language === 'ar' ? 'إدارة المقالات العلمية' : 'Articles Management'}
         </button>
       </div>
 
@@ -269,6 +303,8 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
                       setSelectedQuestionId(q.id);
                       setAnswerText('');
                       setClinicalNote('');
+                      setError(null);
+                      setSuccessMessage(null);
                     }}
                     className={`w-full text-left p-4 rounded-xl border transition-all cursor-pointer ${
                       selectedQuestionId === q.id
@@ -360,6 +396,11 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
               </div>
             ) : (
               <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-slate-500 space-y-4 shadow-sm">
+                {successMessage && (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold">
+                    {successMessage}
+                  </div>
+                )}
                 <CheckSquare size={48} className="mx-auto text-slate-300" />
                 <div>
                   <p className="font-semibold text-slate-800">
@@ -553,6 +594,9 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
                 </div>
 
                 {/* Read-Along script box */}
+                {speechNotice && (
+                  <p className="text-xs text-rose-600 font-medium">{speechNotice}</p>
+                )}
                 <div className="bg-slate-50/50 rounded-xl p-3 border border-slate-100 max-h-[100px] overflow-y-auto">
                   <span className="text-[9px] font-bold text-slate-400 block uppercase tracking-wider mb-1">
                     {language === 'fr' ? 'Texte à lire :' : 'النص المقروء :'}
@@ -565,8 +609,14 @@ export default function ClinicianDashboard({ language }: ClinicianDashboardProps
             </div>
           </div>
         </div>
+      ) : activeDashboardTab === 'guides' ? (
+        <ClinicalGuidesLibrary language={language} />
       ) : (
-        <ArticlesManagementDashboard language={language} />
+        <ArticlesManagementDashboard
+          language={language}
+          clinicianToken={clinicianToken}
+          onUnauthorized={onUnauthorized}
+        />
       )}
     </div>
   );

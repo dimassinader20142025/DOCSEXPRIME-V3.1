@@ -1,21 +1,80 @@
 import { useState, useEffect } from 'react';
-import { Search, ChevronRight, X, Heart, ShieldAlert, BookOpen, Layers, Video, Play, Pause, Square, Volume2, Sparkles, VolumeX } from 'lucide-react';
+import { 
+  Search, 
+  ChevronRight, 
+  X, 
+  Heart, 
+  ShieldAlert, 
+  BookOpen, 
+  Layers, 
+  Video, 
+  Play, 
+  Pause, 
+  Square, 
+  Volume2, 
+  Sparkles, 
+  VolumeX,
+  ExternalLink,
+  Copy,
+  Check,
+  Image as ImageIcon,
+  Filter,
+  Bookmark
+} from 'lucide-react';
 import { RubricId, Article, Language } from '../types';
 import { rubrics, articles as staticArticles } from '../data/articles';
 import { translations } from '../data/translations';
-import { fetchWithRetry } from '../utils/api';
+import { fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
+import MarkdownMessage from './MarkdownMessage';
+
+/** Helper transformant n'importe quel lien YouTube en URL d'intégration propre sans cookies tiers */
+function getEmbedUrl(url?: string): string {
+  if (!url) return '';
+  if (url.includes('/embed/')) return url;
+  const match = url.match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|embed\/|v\/|shorts\/))([\w-]{11})/);
+  if (match && match[1]) {
+    return `https://www.youtube-nocookie.com/embed/${match[1]}?rel=0&modestbranding=1`;
+  }
+  return url;
+}
 
 interface ArticlesSectionProps {
   language: Language;
   initialArticleId?: string | null;
   onClearInitialArticle?: () => void;
+  bookmarkedArticleIds?: Set<string>;
+  onToggleBookmark?: (article: Article) => Promise<void> | void;
 }
 
-export default function ArticlesSection({ language, initialArticleId, onClearInitialArticle }: ArticlesSectionProps) {
+export default function ArticlesSection({
+  language,
+  initialArticleId,
+  onClearInitialArticle,
+  bookmarkedArticleIds,
+  onToggleBookmark,
+}: ArticlesSectionProps) {
   const [selectedRubric, setSelectedRubric] = useState<RubricId | 'all'>('all');
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'scientific' | 'videos'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [openedArticleId, setOpenedArticleId] = useState<string | null>(null);
-  const [articles, setArticles] = useState<Article[]>(staticArticles);
+  const [articles, setArticles] = useState<Article[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = localStorage.getItem('docsexprime_cache_articles');
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length >= staticArticles.length) {
+            return parsed;
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return staticArticles;
+  });
+  const [copiedCitation, setCopiedCitation] = useState(false);
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
 
   // TTS & Audio State
   const [ttsMode, setTtsMode] = useState<'amel' | 'browser'>('amel');
@@ -279,21 +338,29 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
   };
 
   useEffect(() => {
+    let isMounted = true;
     const fetchArticles = async () => {
       try {
-        const response = await fetchWithRetry('/api/articles', undefined, 4, 800);
-        if (response.ok) {
-          const data = await response.json();
+        const data = await fetchJsonWithRetry<Article[]>('/api/articles', undefined, 4, 800);
+        if (isMounted && Array.isArray(data) && data.length > 0) {
           setArticles(data);
+          try {
+            localStorage.setItem('docsexprime_cache_articles', JSON.stringify(data));
+          } catch {
+            // ignore quota errors
+          }
         }
       } catch (err) {
-        console.error("Error fetching articles:", err);
+        console.warn("Articles sync waiting for backend:", err);
       }
     };
     fetchArticles();
-    // Poll for real-time additions/deletions every 10 seconds (slightly relaxed)
+    // Poll for real-time additions/deletions every 10 seconds
     const interval = setInterval(fetchArticles, 10000);
-    return () => clearInterval(interval);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
   }, []);
 
   useEffect(() => {
@@ -309,10 +376,17 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
     }
   }, [initialArticleId, articles, onClearInitialArticle]);
 
-  // Search filter
+  // Search and media filter
   const filteredArticles = articles.filter((article) => {
     // Rubric filter
     if (selectedRubric !== 'all' && article.rubricId !== selectedRubric) {
+      return false;
+    }
+    // Media / Scientific filter
+    if (mediaFilter === 'scientific' && !article.scientific) {
+      return false;
+    }
+    if (mediaFilter === 'videos' && !article.videoUrl) {
       return false;
     }
     // Query filter
@@ -345,11 +419,56 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
         {searchQuery && (
           <button
             onClick={() => setSearchQuery('')}
-            className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400 hover:text-slate-600"
+            className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400 hover:text-slate-600 cursor-pointer"
           >
             <X size={16} />
           </button>
         )}
+      </div>
+
+      {/* Quick Media / Scientific Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold text-slate-500 flex items-center gap-1.5 mr-1">
+            <Filter size={14} className="text-indigo-600" />
+            {language === 'fr' ? 'Type :' : language === 'ar' ? 'النوع:' : 'Type:'}
+          </span>
+          <button
+            onClick={() => setMediaFilter('all')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
+              mediaFilter === 'all'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+            }`}
+          >
+            {language === 'fr' ? 'Tous les formats' : language === 'ar' ? 'كافة المقالات' : 'All formats'} ({articles.length})
+          </button>
+          <button
+            onClick={() => setMediaFilter('scientific')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+              mediaFilter === 'scientific'
+                ? 'bg-amber-600 text-white shadow-xs'
+                : 'bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200/60'
+            }`}
+          >
+            <span>🔬</span>
+            <span>{language === 'fr' ? 'Sexologie Clinique (Scientifique)' : language === 'ar' ? 'أبحاث ومقالات سريرية' : 'Scientific & Clinical'}</span>
+          </button>
+          <button
+            onClick={() => setMediaFilter('videos')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 ${
+              mediaFilter === 'videos'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200/60'
+            }`}
+          >
+            <Video size={13} />
+            <span>{language === 'fr' ? 'Avec Vidéos Explicatives' : language === 'ar' ? 'مع فيديوهات توضيحية' : 'With Explanatory Videos'}</span>
+          </button>
+        </div>
+        <span className="text-xs text-slate-500 font-medium">
+          {filteredArticles.length} {language === 'fr' ? 'articles trouvés' : language === 'ar' ? 'مقال متوفر' : 'articles found'}
+        </span>
       </div>
 
       {/* Rubrics Grid */}
@@ -358,7 +477,7 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
           <Layers size={16} className="text-indigo-600" />
           {translations[language].rubricsTitle}
         </h3>
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
           <button
             onClick={() => setSelectedRubric('all')}
             className={`px-4 py-3 rounded-xl border text-xs font-semibold text-center transition-all ${
@@ -393,7 +512,7 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
         </h3>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {filteredArticles.length === 0 ? (
-            <div className="col-span-full text-center py-12 text-slate-500 text-sm">
+            <div className="col-span-full text-center py-12 text-slate-500 text-sm bg-white rounded-2xl border border-slate-200">
               {language === 'fr' 
                 ? "Aucun article trouvé correspondant à vos critères." 
                 : "لم نجد أي مقال يطابق بحثك."}
@@ -404,39 +523,75 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
               return (
                 <div
                   key={article.id}
-                  className="bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col justify-between hover:border-indigo-500/30 hover:shadow-md transition-all duration-300 group"
+                  className="bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col justify-between hover:border-indigo-500/40 hover:shadow-lg transition-all duration-300 group"
                 >
-                  <div className="p-6 space-y-4">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[10px] font-bold uppercase tracking-wider bg-indigo-50 text-indigo-700 px-3 py-1 rounded-full border border-indigo-100/50">
-                        {rubric?.title[language]}
-                      </span>
-                      {article.scientific && (
-                        <span className="text-[10px] font-bold bg-amber-50 text-amber-700 px-2.5 py-1 rounded-full border border-amber-100/50 flex items-center gap-1">
-                          🔬 {language === 'fr' ? 'Sexologie Clinique (Scientifique)' : language === 'ar' ? 'علم الجنس السريري (علمي)' : 'Clinical Sexology (Scientific)'}
+                  {/* Thumbnail Image Banner */}
+                  {article.imageUrl && !failedImages[article.id] ? (
+                    <div className="relative aspect-[16/9] w-full overflow-hidden bg-slate-100">
+                      <img
+                        src={article.imageUrl}
+                        alt={article.title[language]}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setFailedImages((prev) => ({ ...prev, [article.id]: true }))
+                        }
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                        loading="lazy"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent" />
+                      <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between text-white">
+                        <span className="text-[11px] font-medium bg-black/50 backdrop-blur-md px-2.5 py-1 rounded-full border border-white/20">
+                          {rubric?.title[language]}
                         </span>
-                      )}
-                      {article.videoUrl && (
-                        <span className="text-[10px] font-bold bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-full border border-emerald-100/50 flex items-center gap-1">
-                          <Video size={10} />
-                          {language === 'fr' ? 'Vidéo incluse' : language === 'ar' ? 'فيديو متاح' : 'Video available'}
+                        {article.videoUrl && (
+                          <span className="text-[11px] font-semibold bg-emerald-600/90 backdrop-blur-md px-2.5 py-1 rounded-full border border-white/20 flex items-center gap-1 shadow-sm">
+                            <Video size={12} />
+                            <span>Vidéo</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="relative aspect-[16/9] w-full overflow-hidden bg-gradient-to-br from-slate-900 via-indigo-950 to-slate-800 p-4 flex flex-col justify-between text-white">
+                      <BookOpen size={24} className="text-indigo-300" />
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium bg-white/15 px-2.5 py-1 rounded-full border border-white/15">
+                          {rubric?.title[language]}
+                        </span>
+                        {article.videoUrl && (
+                          <span className="text-[11px] font-semibold bg-emerald-600/90 px-2.5 py-1 rounded-full flex items-center gap-1">
+                            <Video size={12} />
+                            <span>Vidéo</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="p-5 space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {article.scientific && (
+                        <span className="text-[10px] font-bold bg-amber-50 text-amber-800 px-2.5 py-0.5 rounded-full border border-amber-200 flex items-center gap-1">
+                          🔬 {language === 'fr' ? 'Sexologie Clinique' : language === 'ar' ? 'بحث سريري' : 'Clinical Sexology'}
                         </span>
                       )}
                     </div>
-                    <h4 className="text-lg font-display font-semibold text-slate-900 group-hover:text-indigo-600 transition-colors">
+                    <h4 className="text-base md:text-lg font-display font-bold text-slate-900 group-hover:text-indigo-600 transition-colors line-clamp-2">
                       {article.title[language]}
                     </h4>
-                    <p className="text-sm text-slate-600 leading-relaxed line-clamp-3">
-                      {article.summary[language]}
+                    <p className="text-xs md:text-sm text-slate-600 leading-relaxed line-clamp-3">
+                      {article.summary[language].replace(/\*+/g, '')}
                     </p>
                   </div>
-                  <div className="px-6 pb-6 pt-2 border-t border-slate-100 flex justify-end">
+
+                  <div className="px-5 pb-5 pt-3 border-t border-slate-100 flex items-center justify-between">
+                    <span className="text-[11px] text-slate-400 font-medium">DocSexprime v4.0</span>
                     <button
                       onClick={() => setOpenedArticleId(article.id)}
-                      className="text-xs font-semibold text-indigo-600 group-hover:text-indigo-700 flex items-center gap-1 transition-colors"
+                      className="text-xs font-bold text-indigo-600 hover:text-indigo-700 flex items-center gap-1 transition-colors cursor-pointer"
                     >
-                      {language === 'fr' ? 'Lire la suite' : language === 'ar' ? 'اقرأ المقال كاملاً' : 'Read Article'}
-                      <ChevronRight size={14} className="group-hover:translate-x-0.5 transition-transform" />
+                      {language === 'fr' ? 'Consulter le guide' : language === 'ar' ? 'قراءة الدليل' : 'Read Guide'}
+                      <ChevronRight size={14} className="group-hover:translate-x-1 transition-transform" />
                     </button>
                   </div>
                 </div>
@@ -467,60 +622,111 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
                   {openedArticle.title[language]}
                 </h3>
               </div>
-              <button
-                onClick={() => setOpenedArticleId(null)}
-                className="p-2 bg-white hover:bg-slate-50 text-slate-400 hover:text-slate-600 rounded-full border border-slate-200 shadow-sm transition-colors shrink-0"
-              >
-                <X size={18} />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {onToggleBookmark && (
+                  <button
+                    type="button"
+                    onClick={() => void onToggleBookmark(openedArticle)}
+                    className={`px-3 py-2 rounded-full border text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      bookmarkedArticleIds?.has(openedArticle.id)
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                        : 'bg-white hover:bg-indigo-50 text-slate-600 border-slate-200'
+                    }`}
+                    title={translations[language].bookmarks}
+                  >
+                    <Bookmark
+                      size={14}
+                      className={bookmarkedArticleIds?.has(openedArticle.id) ? 'fill-current' : ''}
+                    />
+                    <span className="hidden sm:inline">
+                      {bookmarkedArticleIds?.has(openedArticle.id)
+                        ? language === 'ar'
+                          ? 'محفوظ'
+                          : language === 'en'
+                          ? 'Saved'
+                          : 'Enregistré'
+                        : translations[language].bookmarks}
+                    </span>
+                  </button>
+                )}
+                <button
+                  onClick={() => setOpenedArticleId(null)}
+                  className="p-2 bg-white hover:bg-slate-50 text-slate-400 hover:text-slate-600 rounded-full border border-slate-200 shadow-sm transition-colors shrink-0"
+                >
+                  <X size={18} />
+                </button>
+              </div>
             </div>
 
             {/* Modal Content */}
             <div className="flex-1 overflow-y-auto p-8 space-y-6 text-slate-700 leading-relaxed text-[15px]">
-              {/* Image banner if present */}
-              {openedArticle.imageUrl && !openedArticle.videoUrl && (
-                <img
-                  src={
-                    openedArticle.imageUrl.startsWith('http')
-                      ? openedArticle.imageUrl
-                      : `https://images.unsplash.com/photo-1576091160550-2173dba999ef?auto=format&fit=crop&w=800&q=80`
-                  }
-                  alt={openedArticle.title[language]}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-56 object-cover rounded-2xl border border-slate-200"
-                />
+              {/* Explanatory Medical Image / Infographic */}
+              {openedArticle.imageUrl && !failedImages[`modal-${openedArticle.id}`] && (
+                <div className="space-y-2">
+                  <div className="relative rounded-2xl overflow-hidden border border-slate-200 shadow-sm bg-slate-900">
+                    <img
+                      src={
+                        openedArticle.imageUrl.startsWith('/') ||
+                        openedArticle.imageUrl.startsWith('http')
+                          ? openedArticle.imageUrl
+                          : '/images/mental_health_calm.jpg'
+                      }
+                      alt={openedArticle.title[language]}
+                      referrerPolicy="no-referrer"
+                      onError={() =>
+                        setFailedImages((prev) => ({
+                          ...prev,
+                          [`modal-${openedArticle.id}`]: true,
+                        }))
+                      }
+                      className="w-full h-60 md:h-72 object-cover"
+                    />
+                    <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-slate-950/80 via-slate-950/40 to-transparent p-3 text-white flex items-center justify-between text-xs">
+                      <span className="flex items-center gap-1.5 font-medium">
+                        <ImageIcon size={14} className="text-indigo-400" />
+                        {language === 'fr' ? 'Illustration scientifique & schéma clinique' : language === 'ar' ? 'رسم توضيحي ومخطط سريري' : 'Scientific illustration & clinical diagram'}
+                      </span>
+                      <span className="text-[11px] bg-white/20 backdrop-blur-sm px-2 py-0.5 rounded text-white/90">
+                        DocSexprime v4.0
+                      </span>
+                    </div>
+                  </div>
+                </div>
               )}
 
-              {/* Video Embed block */}
+              {/* Functional YouTube / Medical Video Embed */}
               {openedArticle.videoUrl && (
-                <div className="space-y-2">
-                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider block flex items-center gap-1">
-                    <Video size={14} className="text-emerald-600" />
-                    {language === 'fr' ? 'Vidéo Éducative de Sexologie' : language === 'ar' ? 'فيديو توضيحي في علم الجنس' : 'Educational Sexology Video'}
-                  </span>
-                  <div className="rounded-2xl overflow-hidden shadow-md bg-black aspect-video relative border border-slate-200">
-                    {openedArticle.videoUrl.includes('youtube') || openedArticle.videoUrl.includes('embed') || openedArticle.videoUrl.includes('vimeo') ? (
-                      <iframe
-                        src={openedArticle.videoUrl}
-                        className="w-full h-full absolute inset-0 border-0"
-                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                        allowFullScreen
-                      ></iframe>
-                    ) : (
-                      <video
-                        src={openedArticle.videoUrl}
-                        controls
-                        className="w-full h-full object-cover"
-                        poster="https://images.unsplash.com/photo-1576091160550-2173dba999ef?auto=format&fit=crop&w=800&q=80"
-                      />
-                    )}
+                <div className="space-y-2 bg-slate-900 text-white p-4 rounded-2xl border border-slate-800 shadow-md">
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span className="flex items-center gap-1.5 text-emerald-400">
+                      <Video size={16} />
+                      {language === 'fr' ? 'Vidéo Clinique & Éducative Intégrée' : language === 'ar' ? 'فيديو توضيحي تعليمي مدمج' : 'Embedded Educational Sexology Video'}
+                    </span>
+                    <a
+                      href={openedArticle.videoUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[11px] text-slate-300 hover:text-white flex items-center gap-1 underline underline-offset-2 transition-colors"
+                    >
+                      <span>{language === 'fr' ? 'Ouvrir sur YouTube' : language === 'ar' ? 'مشاهدة على يوتيوب' : 'Open on YouTube'}</span>
+                      <ExternalLink size={12} />
+                    </a>
+                  </div>
+                  <div className="rounded-xl overflow-hidden shadow bg-black aspect-video relative border border-slate-800">
+                    <iframe
+                      src={getEmbedUrl(openedArticle.videoUrl)}
+                      title={openedArticle.title[language]}
+                      className="w-full h-full absolute inset-0 border-0"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                      allowFullScreen
+                    ></iframe>
                   </div>
                 </div>
               )}
 
               {/* Clinical summary accent */}
               <div className="bg-indigo-50/50 border-l-4 border-indigo-600 rounded-r-xl p-4 italic text-slate-600 text-sm">
-                "{openedArticle.summary[language]}"
+                "{openedArticle.summary[language].replace(/\*+/g, '')}"
               </div>
 
               {/* Listen to Article Audio Player */}
@@ -699,20 +905,37 @@ export default function ArticlesSection({ language, initialArticleId, onClearIni
               </div>
 
               {/* Rich Body Text */}
-              <div className="whitespace-pre-wrap space-y-4 text-sm md:text-base">
-                {openedArticle.content[language]}
+              <div className="text-sm md:text-base">
+                <MarkdownMessage text={openedArticle.content[language]} cleanArticlesMode />
               </div>
 
               {/* References Section */}
               {openedArticle.references && (
-                <div className="bg-slate-50 p-5 rounded-2xl border border-slate-150 space-y-2.5">
-                  <h5 className="text-xs font-extrabold text-indigo-700 uppercase tracking-widest flex items-center gap-1.5">
-                    <BookOpen size={14} />
-                    {language === 'fr' ? 'Références Scientifiques & Bibliographiques' : language === 'ar' ? 'المراجع والمصادر العلمية' : 'Scientific & Bibliographical References'}
-                  </h5>
-                  <p className="text-xs text-slate-600 whitespace-pre-wrap leading-relaxed font-mono">
+                <div className="bg-slate-50 p-5 rounded-2xl border border-slate-200 space-y-3 shadow-xs">
+                  <div className="flex items-center justify-between">
+                    <h5 className="text-xs font-extrabold text-indigo-700 uppercase tracking-widest flex items-center gap-1.5">
+                      <BookOpen size={14} />
+                      {language === 'fr' ? 'Références Scientifiques & Bibliographiques' : language === 'ar' ? 'المراجع والمصادر العلمية المحكمة' : 'Scientific & Bibliographical References'}
+                    </h5>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (openedArticle.references) {
+                          navigator.clipboard.writeText(openedArticle.references);
+                          setCopiedCitation(true);
+                          setTimeout(() => setCopiedCitation(false), 2000);
+                        }
+                      }}
+                      className="text-[11px] font-semibold text-slate-600 hover:text-indigo-600 bg-white border border-slate-200 px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors cursor-pointer shadow-xs"
+                      title="Copier les références au format texte"
+                    >
+                      {copiedCitation ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                      <span>{copiedCitation ? (language === 'fr' ? 'Copié !' : 'تم النسخ') : (language === 'fr' ? 'Copier' : 'نسخ')}</span>
+                    </button>
+                  </div>
+                  <div className="p-3.5 bg-white rounded-xl border border-slate-200/80 text-xs text-slate-700 font-mono leading-relaxed whitespace-pre-wrap">
                     {openedArticle.references}
-                  </p>
+                  </div>
                 </div>
               )}
 

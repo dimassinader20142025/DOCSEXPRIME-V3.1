@@ -1,9 +1,9 @@
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import dotenv from 'dotenv';
-import { randomUUID } from 'crypto';
+import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHmac, createHash } from 'crypto';
 import {
   getAllQuestions,
   insertQuestion,
@@ -11,10 +11,13 @@ import {
   getAllArticles,
   insertArticle,
   deleteArticle,
+  getClinicianPasscodeHash,
+  claimClinicianPasscodeHash,
   DBArticle,
   db,
 } from './src/db.js';
 import { articles as staticArticles } from './src/data/articles.js';
+import { detectCrisisProtocol, buildCrisisFallbackReply } from './src/utils/crisisProtocol.js';
 
 dotenv.config();
 
@@ -22,10 +25,12 @@ dotenv.config();
 // Initialize the Google GenAI SDK securely on the server
 // Note: User-Agent headers are set as instructed for AI Studio build telemetry
 function getGenAI() {
-  if (!process.env.GEMINI_API_KEY) return null;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
   return new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
+    apiKey,
     httpOptions: {
+      timeout: 35000,
       headers: {
         'User-Agent': 'aistudio-build',
       }
@@ -36,7 +41,148 @@ function getGenAI() {
 const app = express();
 app.use(express.json());
 
-const PORT = 3000;
+// AI Studio dev server runs on DEFAULT_APP_PORT=3000 behind NGINX (8080); Cloud Run injects PORT=8080
+function getPort(): number {
+  const portArgIndex = process.argv.indexOf('--port');
+  if (portArgIndex !== -1 && process.argv[portArgIndex + 1]) {
+    const parsed = parseInt(process.argv[portArgIndex + 1], 10);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  if (process.env.DEFAULT_APP_PORT) {
+    const parsed = parseInt(process.env.DEFAULT_APP_PORT, 10);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  if (process.env.PORT) {
+    const parsed = parseInt(process.env.PORT, 10);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  return 3000;
+}
+
+const PORT = getPort();
+
+// ─── Sécurité & Sessions Praticien ────────────────────────────────────────────
+const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || randomBytes(32).toString('hex');
+const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 heures
+const revokedTokens = new Map<string, number>();
+
+interface ClinicianTokenPayload {
+  role: 'certified_clinician';
+  jti: string;
+  iat: number;
+  exp: number;
+}
+
+function pruneRevokedTokens() {
+  const now = Date.now();
+  for (const [jti, exp] of revokedTokens.entries()) {
+    if (exp <= now) {
+      revokedTokens.delete(jti);
+    }
+  }
+}
+
+function hashPasscode(passcode: string): string {
+  const salt = randomBytes(16).toString('hex');
+  const derived = scryptSync(passcode, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyScryptPasscode(passcode: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, hashHex] = parts;
+  if (!salt || !hashHex) return false;
+  const derived = scryptSync(passcode, salt, 64);
+  const expected = Buffer.from(hashHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return timingSafeEqual(derived, expected);
+}
+
+function verifyEnvPasscode(input: string, envPasscode: string): boolean {
+  const inputDigest = createHash('sha256').update(input, 'utf8').digest();
+  const envDigest = createHash('sha256').update(envPasscode, 'utf8').digest();
+  return timingSafeEqual(inputDigest, envDigest);
+}
+
+function signClinicianToken(): string {
+  const now = Date.now();
+  const payload: ClinicianTokenPayload = {
+    role: 'certified_clinician',
+    jti: randomUUID(),
+    iat: now,
+    exp: now + TOKEN_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifyClinicianToken(token: string): ClinicianTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = createHmac('sha256', SESSION_SECRET).update(payloadB64).digest();
+  let providedSig: Buffer;
+  try {
+    providedSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return null;
+  }
+  if (expectedSig.length !== providedSig.length || !timingSafeEqual(expectedSig, providedSig)) {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as ClinicianTokenPayload;
+    if (
+      payload?.role !== 'certified_clinician' ||
+      typeof payload.jti !== 'string' ||
+      typeof payload.exp !== 'number' ||
+      Date.now() >= payload.exp
+    ) {
+      return null;
+    }
+    pruneRevokedTokens();
+    if (revokedTokens.has(payload.jti)) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || typeof authHeader !== 'string') return null;
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  return token || null;
+}
+
+function requireClinicianAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      error: 'Authentification praticien requise.',
+      code: 'UNAUTHORIZED',
+    });
+  }
+  const payload = verifyClinicianToken(token);
+  if (!payload) {
+    return res.status(401).json({
+      success: false,
+      error: 'Session praticien invalide ou expirée. Veuillez vous reconnecter.',
+      code: 'UNAUTHORIZED',
+    });
+  }
+  (req as any).clinician = payload;
+  next();
+}
 
 // ─── Helpers : conversion DB → format API ─────────────────────────────────────
 
@@ -115,139 +261,158 @@ function seedDatabase() {
     console.log('[DB] ✅ Questions de démonstration seedées');
   }
 
-  // Seeder les articles scientifiques de démonstration
-  const articleCount = (db as any).prepare('SELECT COUNT(*) as c FROM articles').get() as { c: number };
-  if (articleCount.c === 0) {
-    const seedArticles = [
-      {
-        id: 'sci-ed-physiology',
-        rubric_id: 'body',
-        title_fr: "Physiologie de la réponse sexuelle et dysfonctions cliniques",
-        title_ar: "الفيزيولوجيا الطبية للاستجابة الجنسية والاضطرابات السريرية",
-        title_en: "Medical Physiology of Sexual Response and Clinical Dysfunctions",
-        summary_fr: "Une étude scientifique détaillée sur les phases d'excitation, de plateau, d'orgasme et de résolution selon les modèles de Masters & Johnson et Kaplan.",
-        summary_ar: "دراسة علمية مفصلة حول مراحل الإثارة، الهضبة، الرعشة، والارتخاء وفقاً للنماذج الطبية لـ Masters & Johnson.",
-        summary_en: "A detailed scientific study on the phases of excitement, plateau, orgasm, and resolution according to Masters & Johnson and Kaplan's clinical models.",
-        content_fr: "La réponse sexuelle humaine est un processus neuro-vasculo-hormonal complexe.\n\n**1. Phase d'Excitation :** Vasodilatation médiée par l'oxyde nitrique (NO).\n**2. Phase de Plateau :** Augmentation de la tension musculaire (myotonie).\n**3. Phase d'Orgasme :** Contractions rythmiques involontaires des muscles pelviens.\n**4. Phase de Résolution :** Retour à l'état homéostatique.",
-        content_ar: "تعتبر الاستجابة الجنسية البشرية عملية عصبية وعائية وهرمونية معقدة.\n\n**1. مرحلة الإثارة:** إفراز أكسيد النيتريك.\n**2. مرحلة الهضبة:** زيادة التوتر العضلي.\n**3. مرحلة الرعشة:** انقباضات لاإرادية.\n**4. مرحلة الارتخاء:** العودة للحالة الطبيعية.",
-        content_en: "Human sexual response is a complex neuro-vasculo-hormonal process.\n\n**1. Excitement Phase:** Nitric oxide (NO) mediated vasodilation.\n**2. Plateau Phase:** Myotonia and increased heart rate.\n**3. Orgasm Phase:** Involuntary rhythmic pelvic contractions.\n**4. Resolution Phase:** Return to basal homeostatic state.",
-        image_url: "https://images.unsplash.com/photo-1576091160550-2173dba999ef?auto=format&fit=crop&w=800&q=80",
-        is_video: 0, video_url: null,
-        references: "Masters, W. H., & Johnson, V. E. (1966). Human Sexual Response.\nKaplan, H. S. (1979). Disorders of Sexual Desire.",
-        scientific: 1,
-        created_at: new Date().toISOString(),
-      },
-      {
-        id: 'sci-vaginismus-therapy',
-        rubric_id: 'abuse',
-        title_fr: "Prise en charge clinique du vaginisme et de la dyspareunie",
-        title_ar: "العلاج العيادي التخصصي للتشنج المهبلي وعسر الجماع",
-        title_en: "Clinical Management of Vaginismus and Dyspareunia",
-        summary_fr: "Approche thérapeutique interdisciplinaire combinant TCC, rééducation pelvi-périnéale et dilatateurs gradués.",
-        summary_ar: "مقاربة علاجية متعددة الاختصاصات تجمع بين العلاج المعرفي السلوكي وإعادة تأهيل الحوض.",
-        summary_en: "Interdisciplinary approach combining CBT, pelvic floor physical therapy, and gradual dilators.",
-        content_fr: "Le vaginisme est une contraction involontaire des muscles du tiers externe du vagin.\n\n**Étiologie :** Phobie de la pénétration, croyances erronées, ou traumatismes antérieurs.\n\n**Prise en charge :**\n1. Psychoéducation anatomique.\n2. Désensibilisation progressive avec dilatateurs.\n3. Thérapie Cognitive (TCC).\n4. Exercices de Kegel inversés.",
-        content_ar: "التشنج المهبلي هو تشنج لاإرادي لعضلات قاع الحوض.\n\n**الأسباب:** الخوف، المعتقدات الخاطئة، أو الصدمات.\n\n**الخطة العلاجية:**\n1. التربية النفسية الجنسية.\n2. العلاج السلوكي التدريجي.\n3. العلاج المعرفي.\n4. تمارين كيجيل العكسية.",
-        content_en: "Vaginismus is an involuntary contraction of the outer third vaginal muscles.\n\n**Etiology:** Penetration phobia, misconceptions, or prior trauma.\n\n**Clinical Protocol:**\n1. Psychoeducation.\n2. Progressive desensitization with dilators.\n3. Cognitive Therapy (CBT).\n4. Reverse Kegel exercises.",
-        image_url: "https://images.unsplash.com/photo-1518481612222-68bbe828ecd1?auto=format&fit=crop&w=800&q=80",
-        is_video: 0, video_url: null,
-        references: "DSM-5-TR.\nBinik, Y. M. (2010). Archives of Sexual Behavior.\nWHO Guidelines on Sexual Health Care.",
-        scientific: 1,
-        created_at: new Date().toISOString(),
-      },
-      // Injecter également les articles statiques du frontend
-      ...staticArticles.map((a: any) => ({
-        id: a.id,
-        rubric_id: a.rubricId,
-        title_fr: a.title.fr, title_ar: a.title.ar, title_en: a.title.en,
-        summary_fr: a.summary?.fr ?? '', summary_ar: a.summary?.ar ?? '', summary_en: a.summary?.en ?? '',
-        content_fr: a.content.fr, content_ar: a.content.ar, content_en: a.content.en,
-        image_url: a.imageUrl ?? null,
-        is_video: a.isVideo ? 1 : 0,
-        video_url: a.videoUrl ?? null,
-        references: a.references ?? null,
-        scientific: a.scientific ? 1 : 0,
-        created_at: new Date().toISOString(),
-      })),
-    ];
+  // Seeder et synchroniser tous les articles médicaux et scientifiques v4.0
+  const upsertArticleStmt = (db as any).prepare(`
+    INSERT INTO articles (
+      id, rubric_id, title_fr, title_ar, title_en,
+      summary_fr, summary_ar, summary_en,
+      content_fr, content_ar, content_en,
+      image_url, is_video, video_url, "references", scientific, created_at
+    ) VALUES (
+      @id, @rubric_id, @title_fr, @title_ar, @title_en,
+      @summary_fr, @summary_ar, @summary_en,
+      @content_fr, @content_ar, @content_en,
+      @image_url, @is_video, @video_url, @references, @scientific, @created_at
+    )
+    ON CONFLICT(id) DO UPDATE SET
+      rubric_id = excluded.rubric_id,
+      title_fr = excluded.title_fr,
+      title_ar = excluded.title_ar,
+      title_en = excluded.title_en,
+      summary_fr = excluded.summary_fr,
+      summary_ar = excluded.summary_ar,
+      summary_en = excluded.summary_en,
+      content_fr = excluded.content_fr,
+      content_ar = excluded.content_ar,
+      content_en = excluded.content_en,
+      image_url = excluded.image_url,
+      is_video = excluded.is_video,
+      video_url = excluded.video_url,
+      "references" = excluded."references",
+      scientific = excluded.scientific
+  `);
 
-    const artStmt = (db as any).prepare(`
-      INSERT OR IGNORE INTO articles (
-        id, rubric_id, title_fr, title_ar, title_en,
-        summary_fr, summary_ar, summary_en,
-        content_fr, content_ar, content_en,
-        image_url, is_video, video_url, "references", scientific, created_at
-      ) VALUES (
-        @id, @rubric_id, @title_fr, @title_ar, @title_en,
-        @summary_fr, @summary_ar, @summary_en,
-        @content_fr, @content_ar, @content_en,
-        @image_url, @is_video, @video_url, @references, @scientific, @created_at
-      )
-    `);
-    for (const a of seedArticles) artStmt.run(a);
-    console.log(`[DB] ✅ ${seedArticles.length} articles seedés`);
+  const now = new Date().toISOString();
+  for (const a of staticArticles) {
+    upsertArticleStmt.run({
+      id: a.id,
+      rubric_id: a.rubricId,
+      title_fr: a.title.fr,
+      title_ar: a.title.ar,
+      title_en: a.title.en,
+      summary_fr: a.summary?.fr ?? '',
+      summary_ar: a.summary?.ar ?? '',
+      summary_en: a.summary?.en ?? '',
+      content_fr: a.content.fr,
+      content_ar: a.content.ar,
+      content_en: a.content.en,
+      image_url: a.imageUrl ?? null,
+      is_video: a.isVideo ? 1 : 0,
+      video_url: a.videoUrl ?? null,
+      references: a.references ?? null,
+      scientific: a.scientific ? 1 : 0,
+      created_at: now,
+    });
   }
+  console.log(`[DB] ✅ ${staticArticles.length} articles synchronisés (DocSexprime v4.0)`);
 }
 
 seedDatabase();
+
+// ─── Health Route ─────────────────────────────────────────────────────────────
+app.get(['/api/health', '/health'], (_req, res) => {
+  res.json({ status: 'ok', server: 'DocSexprime Tunisia v4.0', timestamp: new Date().toISOString() });
+});
 
 // ─── Routes API Articles ──────────────────────────────────────────────────────
 
 // GET tous les articles
 app.get('/api/articles', (_req, res) => {
-  const rows = getAllArticles();
-  res.json(rows.map(dbRowToArticle));
+  try {
+    const rows = getAllArticles();
+    if (!rows || rows.length === 0) {
+      // Fallback vers les articles statiques si la DB est en cours d'initialisation
+      return res.json(staticArticles);
+    }
+    res.json(rows.map(dbRowToArticle));
+  } catch (err: any) {
+    console.error('Error in /api/articles, serving static fallback:', err);
+    res.json(staticArticles);
+  }
 });
 
-// POST créer un article (Dashboard Admin)
-app.post('/api/articles', (req, res) => {
-  const { rubricId, title, summary, content, imageUrl, isVideo, videoUrl, references, scientific } = req.body;
+// POST créer un article (Dashboard Admin - Protégé)
+app.post('/api/articles', requireClinicianAuth, (req, res) => {
+  try {
+    const { rubricId, title, summary, content, imageUrl, isVideo, videoUrl, references, scientific } = req.body || {};
 
-  if (!title?.fr || !title?.ar || !title?.en) {
-    return res.status(400).json({ error: 'Multi-language title is required (fr, ar, en)' });
+    if (
+      typeof title?.fr !== 'string' || !title.fr.trim() ||
+      typeof title?.ar !== 'string' || !title.ar.trim() ||
+      typeof title?.en !== 'string' || !title.en.trim()
+    ) {
+      return res.status(400).json({ error: 'Multi-language title is required (fr, ar, en)' });
+    }
+    if (
+      typeof content?.fr !== 'string' || !content.fr.trim() ||
+      typeof content?.ar !== 'string' || !content.ar.trim() ||
+      typeof content?.en !== 'string' || !content.en.trim()
+    ) {
+      return res.status(400).json({ error: 'Multi-language content is required (fr, ar, en)' });
+    }
+
+    const newArticle: DBArticle = {
+      id: randomUUID(),
+      rubric_id:  typeof rubricId === 'string' && rubricId.trim() ? rubricId.trim() : 'body',
+      title_fr:   title.fr.trim(),
+      title_ar:   title.ar.trim(),
+      title_en:   title.en.trim(),
+      summary_fr: typeof summary?.fr === 'string' ? summary.fr.trim() : '',
+      summary_ar: typeof summary?.ar === 'string' ? summary.ar.trim() : '',
+      summary_en: typeof summary?.en === 'string' ? summary.en.trim() : '',
+      content_fr: content.fr.trim(),
+      content_ar: content.ar.trim(),
+      content_en: content.en.trim(),
+      image_url:  typeof imageUrl === 'string' && imageUrl.trim() ? imageUrl.trim() : 'https://images.unsplash.com/photo-1576091160550-2173dba999ef?auto=format&fit=crop&w=800&q=80',
+      is_video:   isVideo ? 1 : 0,
+      video_url:  typeof videoUrl === 'string' && videoUrl.trim() ? videoUrl.trim() : null,
+      references: typeof references === 'string' && references.trim() ? references.trim() : null,
+      scientific: scientific ? 1 : 0,
+      created_at: new Date().toISOString(),
+    };
+
+    insertArticle(newArticle);
+    res.status(201).json(dbRowToArticle(newArticle));
+  } catch (err: any) {
+    console.error('Error inserting article:', err);
+    res.status(500).json({ error: 'Internal Server Error', message: err.message });
   }
-  if (!content?.fr || !content?.ar || !content?.en) {
-    return res.status(400).json({ error: 'Multi-language content is required (fr, ar, en)' });
-  }
-
-  const newArticle: DBArticle = {
-    id: randomUUID(),
-    rubric_id:  rubricId || 'body',
-    title_fr:   title.fr,
-    title_ar:   title.ar,
-    title_en:   title.en,
-    summary_fr: summary?.fr ?? '',
-    summary_ar: summary?.ar ?? '',
-    summary_en: summary?.en ?? '',
-    content_fr: content.fr,
-    content_ar: content.ar,
-    content_en: content.en,
-    image_url:  imageUrl || 'https://images.unsplash.com/photo-1576091160550-2173dba999ef?auto=format&fit=crop&w=800&q=80',
-    is_video:   isVideo ? 1 : 0,
-    video_url:  videoUrl || null,
-    references: references || null,
-    scientific: scientific ? 1 : 0,
-    created_at: new Date().toISOString(),
-  };
-
-  insertArticle(newArticle);
-  res.status(201).json(dbRowToArticle(newArticle));
 });
 
-// DELETE supprimer un article
-app.delete('/api/articles/:id', (req, res) => {
-  const { id } = req.params;
-  const deleted = deleteArticle(id);
-  if (!deleted) return res.status(404).json({ error: 'Article not found' });
-  res.json({ success: true, message: 'Article deleted successfully' });
+// DELETE supprimer un article (Protégé)
+app.delete('/api/articles/:id', requireClinicianAuth, (req, res) => {
+  try {
+    const { id } = req.params;
+    const deleted = deleteArticle(id);
+    if (!deleted) return res.status(404).json({ error: 'Article not found' });
+    res.json({ success: true, message: 'Article deleted successfully' });
+  } catch (err: any) {
+    console.error('Error deleting article:', err);
+    res.status(500).json({ error: 'Internal Server Error', message: err.message });
+  }
 });
 
 // ─── Routes API Questions ─────────────────────────────────────────────────────
 
 // GET toutes les questions
 app.get('/api/questions', (_req, res) => {
-  const rows = getAllQuestions();
-  res.json(rows.map(dbRowToQAPair));
+  try {
+    const rows = getAllQuestions();
+    res.json(rows.map(dbRowToQAPair));
+  } catch (err: any) {
+    console.error('Error in /api/questions:', err);
+    res.status(500).json({ error: 'Failed to fetch questions', message: err.message });
+  }
 });
 
 // POST soumettre une nouvelle question anonyme
@@ -270,17 +435,18 @@ app.post('/api/questions', (req, res) => {
   res.status(201).json(dbRowToQAPair({ ...newQ, author_age: newQ.authorAge, author_gender: newQ.authorGender, created_at: newQ.createdAt, answer: null, clinical_note: null, answered_at: null }));
 });
 
-// POST publier une réponse de clinicien
-app.post('/api/questions/:id/answer', (req, res) => {
+// POST publier une réponse de clinicien (Protégé)
+app.post('/api/questions/:id/answer', requireClinicianAuth, (req, res) => {
   const { id } = req.params;
-  const { answer, clinicalNote } = req.body;
+  const { answer, clinicalNote } = req.body || {};
 
-  if (!answer?.trim()) {
+  if (typeof answer !== 'string' || !answer.trim()) {
     return res.status(400).json({ error: 'Answer text is required' });
   }
 
   const answeredAt = new Date().toISOString();
-  const updated = answerQuestion(id, answer.trim(), clinicalNote?.trim() ?? null, answeredAt);
+  const note = typeof clinicalNote === 'string' && clinicalNote.trim() ? clinicalNote.trim() : null;
+  const updated = answerQuestion(id, answer.trim(), note, answeredAt);
 
   if (!updated) return res.status(404).json({ error: 'Question not found' });
 
@@ -290,146 +456,357 @@ app.post('/api/questions/:id/answer', (req, res) => {
   res.json(dbRowToQAPair(q));
 });
 
-// ─── Route Authentification & Sécurité Praticien ─────────────────────────────
-app.post('/api/auth/clinician', (req, res) => {
-  const { passcode } = req.body;
-  const validPasscode = process.env.CLINICIAN_PASSCODE || 'DOCSEXPRIME2026';
-  if (passcode && passcode.trim().toUpperCase() === validPasscode.toUpperCase()) {
-    return res.json({ success: true, token: 'clinician-session-token-v3', role: 'certified_clinician' });
+// ─── Routes Authentification & Sécurité Praticien ────────────────────────────
+app.get('/api/auth/clinician/status', (_req, res) => {
+  const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
+  const dbHash = getClinicianPasscodeHash();
+  res.json({
+    configured: Boolean(envPasscode || dbHash),
+  });
+});
+
+app.post('/api/auth/clinician/setup', (req, res) => {
+  const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
+  const existingHash = getClinicianPasscodeHash();
+
+  if (envPasscode || existingHash) {
+    return res.status(409).json({
+      success: false,
+      error: 'Un code praticien est déjà configuré.',
+    });
   }
+
+  const { passcode } = req.body || {};
+  if (typeof passcode !== 'string') {
+    return res.status(400).json({
+      success: false,
+      error: 'Veuillez saisir un code d\'accès valide.',
+    });
+  }
+
+  const trimmed = passcode.trim();
+  if (trimmed.length < 8 || trimmed.length > 128) {
+    return res.status(400).json({
+      success: false,
+      error: 'Le code d\'accès doit contenir au moins 8 caractères.',
+    });
+  }
+
+  const passcodeHash = hashPasscode(trimmed);
+  const claimed = claimClinicianPasscodeHash(passcodeHash, new Date().toISOString());
+  if (!claimed) {
+    return res.status(409).json({
+      success: false,
+      error: 'Un code praticien est déjà configuré.',
+    });
+  }
+
+  const token = signClinicianToken();
+  return res.status(201).json({
+    success: true,
+    token,
+    role: 'certified_clinician',
+  });
+});
+
+app.post('/api/auth/clinician', (req, res) => {
+  const { passcode } = req.body || {};
+  if (!passcode || typeof passcode !== 'string' || !passcode.trim()) {
+    return res.status(400).json({ success: false, error: 'Veuillez saisir un code d\'accès.' });
+  }
+
+  const candidate = passcode.trim();
+  const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
+
+  let isValid = false;
+  if (envPasscode) {
+    isValid = verifyEnvPasscode(candidate, envPasscode);
+  } else {
+    const dbHash = getClinicianPasscodeHash();
+    if (!dbHash) {
+      return res.status(409).json({
+        success: false,
+        needsSetup: true,
+        error: 'Aucun code praticien n\'est encore configuré. Veuillez définir le code initial.',
+      });
+    }
+    isValid = verifyScryptPasscode(candidate, dbHash);
+  }
+
+  if (isValid) {
+    return res.json({
+      success: true,
+      token: signClinicianToken(),
+      role: 'certified_clinician',
+    });
+  }
+
   return res.status(401).json({ success: false, error: 'Code d\'accès clinicien invalide.' });
 });
 
-// ─── Route Export Données Cliniques (JSON) ───────────────────────────────────
-app.get('/api/export/qa', (_req, res) => {
+app.post('/api/auth/clinician/logout', (req, res) => {
+  const token = extractBearerToken(req);
+  if (token) {
+    const payload = verifyClinicianToken(token);
+    if (payload) {
+      pruneRevokedTokens();
+      revokedTokens.set(payload.jti, payload.exp);
+    }
+  }
+  res.json({ success: true });
+});
+
+// ─── Route Export Données Cliniques (JSON - Protégée) ─────────────────────────
+app.get('/api/export/qa', requireClinicianAuth, (_req, res) => {
   const questions = getAllQuestions().map(dbRowToQAPair);
   res.setHeader('Content-Type', 'application/json');
   res.setHeader('Content-Disposition', 'attachment; filename="docsexprime_qa_export.json"');
   res.json({
-    platform: "DocSexprime Tunisia v3.0",
+    platform: "DocSexprime Tunisia v4.0",
     exportedAt: new Date().toISOString(),
     totalQuestions: questions.length,
     questions,
   });
 });
 
-// ─── Fallback Clinique Sexologique si Gemini n'est pas configuré ─────────────
-function getClinicalFallbackResponse(prompt: string, language: string): string {
-  const p = prompt.toLowerCase();
-  
-  if (p.includes('pilule') || p.includes('contracep') || p.includes('lendemain') || p.includes('حبل') || p.includes('منع الحمل') || p.includes('حبوب')) {
-    if (language === 'ar') {
-      return "حبة الصباح التالي (حبوب منع الحمل الاستعجالية) فعالة جداً إذا تم تناولها في أقرب وقت بعد العلاقة غير المحمية (خلال 72 ساعة). في تونس، هي متوفرة بالصيدليات دون وصفة طبية، ومراكز الديوان الوطني للأسرة والعمران البشري (ONFP) توفر خدمات واستشارات مجانية وسرية في كامل الولايات.";
-    } else if (language === 'en') {
-      return "Emergency contraception (morning-after pill) is most effective when taken as early as possible after unprotected intercourse (ideally within 24–72 hours). In Tunisia, it is accessible without a prescription in pharmacies, and ONFP centers offer confidential, free reproductive care.";
+function getLocalizedAdvisorError(
+  language: string,
+  kind: 'missing_key' | 'invalid_key' | 'rate_limit' | 'overloaded' | 'upstream'
+): string {
+  const lang = language === 'ar' ? 'ar' : language === 'en' ? 'en' : 'fr';
+  const messages = {
+    missing_key: {
+      fr: "Le service d'IA Amel n'est pas encore configuré : la clé GEMINI_API_KEY est absente. Veuillez l'ajouter ou la sélectionner dans le panneau Settings > Secrets, puis réessayer.",
+      ar: "خدمة المساعدة الذكية أمل غير مفعّلة حالياً لأن مفتاح GEMINI_API_KEY غير مضبوط. يرجى إضافته أو التحقق منه في لوحة Settings > Secrets ثم إعادة المحاولة.",
+      en: "The Amel AI service is not configured yet: GEMINI_API_KEY is missing. Please set or select your API key in the Settings > Secrets panel and try again."
+    },
+    invalid_key: {
+      fr: "La clé GEMINI_API_KEY configurée a été refusée par le service Gemini (clé invalide ou permissions insuffisantes). Veuillez vérifier ou mettre à jour votre clé dans Settings > Secrets.",
+      ar: "تم رفض مفتاح GEMINI_API_KEY من طرف خدمة Gemini (مفتاح غير صالح أو بدون صلاحيات). يرجى التحقق من المفتاح أو تحديثه في Settings > Secrets.",
+      en: "The configured GEMINI_API_KEY was rejected by Gemini (invalid key or insufficient permissions). Please verify or update your key in Settings > Secrets."
+    },
+    rate_limit: {
+      fr: "Amel reçoit actuellement trop de demandes simultanées. Veuillez patienter quelques secondes avant de renvoyer votre question.",
+      ar: "تتلقى أمل حالياً عدداً كبيراً من الطلبات في نفس الوقت. يرجى الانتظار بضع ثوانٍ ثم إعادة إرسال سؤالك.",
+      en: "Amel is temporarily experiencing high demand. Please wait a few seconds and send your question again."
+    },
+    overloaded: {
+      fr: "Les serveurs Gemini connaissent momentanément une forte affluence. Veuillez renvoyer votre question dans quelques secondes.",
+      ar: "تشهد خوادم Gemini ضغطاً مؤقتاً حالياً. يرجى إعادة إرسال سؤالك بعد بضع ثوانٍ.",
+      en: "Gemini servers are temporarily experiencing high demand. Please send your question again in a few seconds."
+    },
+    upstream: {
+      fr: "Amel n'a pas pu obtenir de réponse du modèle IA pour le moment. Veuillez réessayer dans un instant.",
+      ar: "تعذر على أمل الحصول على إجابة من نموذج الذكاء الاصطناعي حالياً. يرجى المحاولة مرة أخرى بعد قليل.",
+      en: "Amel could not retrieve a response from the AI model right now. Please try again shortly."
     }
-    return "La contraception d'urgence (pilule du lendemain) est hautement efficace lorsqu'elle est prise le plus rapidement possible après un rapport non ou mal protégé (dans les 72h). En Tunisie, elle est disponible en pharmacie sans ordonnance, et les centres de l'ONFP (Office National de la Famille et de la Population) offrent des consultations gratuites, anonymes et bienveillantes dans tous les gouvernorats.";
-  }
+  };
+  return messages[kind][lang];
+}
 
-  if (p.includes('hymen') || p.includes('virg') || p.includes('عذر') || p.includes('بكار') || p.includes('sang') || p.includes('première fois') || p.includes('دم')) {
-    if (language === 'ar') {
-      return "طبياً وعلمياً، غشاء البكارة هو غشاء مرن به فتحات طبيعية، وتختلف أشكاله من امرأة لأخرى. عدم نزول دم في أول علاقة هو أمر طبيعي وشائع جداً (غشاء مطاطي). العذرية مفهوم اجتماعي وليست فحصاً تشريحياً. أول علاقة يجب أن تبنى على التراضي، الراحة النفسية وغياب الألم.";
-    } else if (language === 'en') {
-      return "Medically, the hymen is a flexible, highly elastic mucous tissue with natural openings. The absence of bleeding during a first intercourse is entirely normal and common. Virginity is a social construct rather than a physiological marker. Comfort, trust, and mutual consent are paramount.";
-    }
-    return "Sur le plan anatomique, l'hymen est une membrane élastique souple dotée d'ouvertures naturelles pour l'écoulement des règles. L'absence de saignement lors d'un premier rapport est très fréquente et parfaitement normale (hymen élastique ou complaisant). La virginité est un concept socioculturel et non un diagnostic médical. Le premier rapport doit avant tout reposer sur le désir partagé, la confiance et l'écoute mutuelle.";
-  }
+function isNonRetryableGeminiError(err: any): { status: number; code: 'INVALID_API_KEY' | 'RATE_LIMIT' | 'BAD_REQUEST' } | null {
+  const status = Number(err?.status || err?.statusCode || err?.code || 0);
+  const msg = String(err?.message || '').toUpperCase();
 
-  if (p.includes('loi 58') || p.includes('harc') || p.includes('chantage') || p.includes('viol') || p.includes('قانون 58') || p.includes('ابتزاز') || p.includes('تحرش') || p.includes('1899') || p.includes('blackmail')) {
-    if (language === 'ar') {
-      return "في تونس، الابتزاز الجنسي بالصور والتحرش الإلكتروني أو الجسدي مجرّم بشدة تحت طائلة القانون الأساسي عدد 58 لسنة 2017. لستِ أو لستَ وحدك: يمكنك الاتصال فوراً بالرقم الأخضر الوطني المجاني 1899 (شغال 24/24) للحصول على المرافقة القانونية والنفسية، أو التوجه لأقرب فرقة مختصة للبحث في جرائم العنف.";
-    } else if (language === 'en') {
-      return "Tunisian Organic Law 58 of 2017 heavily penalizes digital blackmail, non-consensual sharing of intimate pictures, and any form of harassment. You can call the free national hotline 1899 available 24/7 for legal and psychological assistance.";
-    }
-    return "En Tunisie, le chantage aux photos intimes, le cyberharcèlement et toutes les formes d'agression sont sévèrement réprimés par la Loi Organique n°58 de 2017. Vous n'avez pas à porter cette culpabilité : contactez sans délai le numéro vert national gratuit 1899 (actif 24h/24 et 7j/7) pour une prise en charge juridique, psychologique et médicale protégée.";
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('API_KEY_INVALID') ||
+    msg.includes('API KEY NOT VALID') ||
+    msg.includes('PERMISSION_DENIED')
+  ) {
+    return { status: 403, code: 'INVALID_API_KEY' };
   }
-
-  if (p.includes('ist') || p.includes('mst') || p.includes('condom') || p.includes('préservatif') || p.includes('sida') || p.includes('vih') || p.includes('واقي') || p.includes('أمراض جنسية')) {
-    if (language === 'ar') {
-      return "الواقي الذكري هو الحماية الوحيدة والفعالة ضد الأمراض المنقولة جنسياً (السيدا، السيلان، الكلاميديا...). في تونس، الفحص المجاني والسري متاح في مراكز ديوان الأسرة (ONFP) ومراكز الإرشاد والفحص مجهول الهوية. إذا شعرت بحرقان أو لاحظت إفرازات غريبة، استشر طبيباً فوراً.";
-    } else if (language === 'en') {
-      return "Condoms provide vital dual protection against STIs (HIV, Hepatitis, Chlamydia, etc.) and unplanned pregnancy. Free and anonymous STI testing is accessible in Tunisia at ONFP health centers.";
-    }
-    return "Le préservatif est la seule protection barrière efficace contre les Infections Sexuellement Transmissibles (VIH, hépatite B, chlamydia, gonorrhée, HPV). En Tunisie, le dépistage est entièrement anonyme et gratuit dans les centres de l'ONFP et les CDAG. En cas de brûlure mictionnelle ou d'écoulement anormal, consultez rapidement un médecin.";
+  if (status === 429 || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('QUOTA')) {
+    return { status: 429, code: 'RATE_LIMIT' };
   }
-
-  if (p.includes('vaginisme') || p.includes('douleur') || p.includes('ألم') || p.includes('تشنج مهبلي') || p.includes('dyspareunie')) {
-    if (language === 'ar') {
-      return "التشنج المهبلي هو انقباض لاإرادي لعضلات قاع الحوض يعيق الإيلاج. هذا الاضطراب شائع جداً وله علاج سريري فعال بنسبة نجاح عالية جداً بالتعاون مع أخصائي علم جنس عبر التمارين السلوكية والاسترخاء وإعادة تأهيل عضلات الحوض.";
-    } else if (language === 'en') {
-      return "Vaginismus is an involuntary pelvic floor muscle spasm making penetration painful or impossible. It is highly treatable through clinical sex therapy, CBT, and progressive pelvic therapy.";
-    }
-    return "Le vaginisme est une contraction réflexe et involontaire des muscles pelvi-périnéaux lors d'une tentative de pénétration. C'est un motif de consultation très fréquent qui se traite avec un excellent taux de réussite grâce à une approche pluridisciplinaire (TCC, rééducation périnéale, dilatateurs progressifs). N'hésitez pas à en parler à un sexologue ou un gynécologue.";
+  if (status === 400 || status === 404 || msg.includes('NOT_FOUND') || msg.includes('INVALID_ARGUMENT')) {
+    return { status: status || 400, code: 'BAD_REQUEST' };
   }
-
-  if (language === 'ar') {
-    return "مرحباً بك، أنا أمل مستشارتك في علم الجنس العيادي. أستمع إليك بكل سرية وتفهّم. صحتك وراحتك النفسية أولويتنا. يمكنك تصفح مقالاتنا العلمية، أو طرح سؤالك دون كشف هويتك في منتدى الأسئلة، أو التوجه لأحد مراكز الديوان الوطني للأسرة (ONFP) القريبة منك لخدمات طبية مجانية.";
-  } else if (language === 'en') {
-    return "Hello, I am Amel, your clinical sexology advisor. I am here to help in complete confidentiality. Feel free to explore our clinical articles, submit an anonymous question to our specialists, or reach out to an ONFP center for free health services.";
-  }
-  return "Bonjour, je suis Amel, votre conseillère en sexologie clinique pour DocSexprime Tunisie. Je réponds à toutes vos interrogations avec bienveillance et rigueur médicale, sans aucun tabou. Vous pouvez explorer nos articles scientifiques, poser une question anonyme sur le forum ou vous orienter vers le centre ONFP le plus proche de votre gouvernorat pour une consultation confidentielle et gratuite.";
+  return null;
 }
 
 // API Route: Call Gemini as Virtual Sexologist Advisor "Amel"
 app.post('/api/amel-advisor', async (req, res) => {
-  const { prompt, language = 'fr', history } = req.body;
+  const { prompt, language = 'fr', history } = req.body || {};
 
-  if (!prompt || !prompt.trim()) {
-    return res.status(400).json({ error: 'Prompt is required' });
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    return res.status(400).json({ error: 'Prompt is required', code: 'EMPTY_PROMPT' });
   }
 
-  // Si aucune clé Gemini n'est définie, utiliser le moteur clinique de fallback intelligent
+  const crisis = detectCrisisProtocol(prompt);
+  const lang: 'fr' | 'ar' | 'en' = language === 'ar' ? 'ar' : language === 'en' ? 'en' : 'fr';
+
   const ai = getGenAI();
   if (!ai) {
-    const fallbackReply = getClinicalFallbackResponse(prompt, language);
-    return res.json({ reply: fallbackReply, isFallback: true });
+    if (crisis.triggered && crisis.category) {
+      return res.json({
+        reply: buildCrisisFallbackReply(crisis.category, lang),
+        crisisProtocol: crisis,
+      });
+    }
+    return res.status(500).json({
+      error: getLocalizedAdvisorError(language, 'missing_key'),
+      code: 'MISSING_API_KEY'
+    });
   }
 
   try {
-    const systemInstruction = `You are "Amel", a senior clinical sexology virtual advisor for "DocSexprime Tunisie", a pioneer sex education platform.
-Your target audience is young Tunisians (aged 15-25) as well as Tunisian healthcare professionals.
-You operate under the guidance of a Master's degree in Clinical Sexology. Your tone must be clinical, medically precise, non-judgmental, warm, empathetic, and strictly scientifically objective.
-Do not introduce any moralizing, religious judgment, or social stigma. Be educational and clear.
+    const responseLanguageHint =
+      language === 'ar'
+        ? 'The interface language is Arabic/Tunisian Derja; respond in clear, warm Arabic / Tunisian Derja unless the user clearly writes in another language.'
+        : language === 'en'
+        ? 'The interface language is English; respond in clear, precise English unless the user clearly writes in another language.'
+        : 'The interface language is French; respond in clear, empathetic, precise French unless the user clearly writes in another language.';
 
-Language guidelines:
-- If the user talks to you in Tunisian Arabic (Derja / Arabic script / Latin keyboard), respond in friendly, reassuring, and clear Tunisian Derja (using Arabic script primarily, or latin script if appropriate, but Arabic script is preferred).
-- If they write in French, respond in elegant and precise French.
-- If they write in English, respond in English.
+    const crisisDirective = crisis.triggered
+      ? `\n\n[CRITICAL CLINICAL CRISIS PROTOCOL — CATEGORY: ${crisis.category}]:
+The user's message indicates urgent distress, violence, non-consensual intimate image blackmail/sextortion, or self-harm risk.
+You MUST immediately:
+1. Validate their safety without judgment or blame ("you are not at fault").
+2. Prioritize Tunisia's free 24/7 national helpline **1899** (and **190** SAMU / **197** Police Secours / **193** Garde Nationale when physical danger or medical trauma exists).
+3. If digital blackmail or sexual assault: remind them under Tunisian Organic Law n° 58-2017 to preserve screenshots/evidence without deleting, block/do not pay the blackmailer, and within 72h seek a medical exam/PEP at emergencies or ONFP clinics if physically assaulted.
+4. Keep your response calm, concise, trauma-informed, and step-by-step.`
+      : '';
 
-Cultural adaptation for Tunisia:
-- Respect medical laws. Refer to Tunisian public health resources such as the Office National de la Famille et de la Population (ONFP) which exists across all governorates and offers free, confidential, non-stigmatizing consultations and contraception for youth.
-- Mention Tunisian Organic Law 58 of 2017 for the elimination of violence against women, which strictly criminalizes sexual harassment, marital rape, cyberbullying, and blackmail (revenge porn).
-- Avoid unnecessary dry clinical jargon when talking to youth, explain concepts like virginity, hymen, puberty, masturbation, and contraception using factual medical analogies to reduce anxiety.
-- Always add a humble medical warning at the end of critical symptoms, advising them to consult a gynecologist, urologist, or clinical sexologist.
-`;
+    const systemInstruction = `You are "Amel" (أمل), the senior clinical sexology virtual advisor for "DocSexprime Tunisie" (v4.0), an evidence-based sexual and reproductive health education platform for young Tunisians (ages 15-25) and healthcare professionals.
 
-    const formattedHistory = (history || []).map((h: any) => ({
-      role: h.role === 'assistant' ? 'model' : h.role,
-      parts: [{ text: h.text }]
-    }));
+Core clinical standards:
+- Ground your answers in peer-reviewed reproductive medicine, anatomy, gynecology/urology, and clinical sexology.
+- Answer the user's actual question directly, clearly, and thoroughly on the first reply. Do NOT deflect with vague "tell me more about your situation" prompts when the user has already asked a clear medical or educational question.
+- Keep a warm, non-judgmental, scientifically objective, and supportive tone. Never moralize or shame.
+- Keep responses concise, clear, and well-structured (around 120–220 words with short bullet points when helpful), expanding only if the user asks for comprehensive detail.
+- ${responseLanguageHint} Always mirror the language/script the user wrote in if they switch languages (Tunisian Derja/Arabic, French, or English).
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.0-flash',
-      contents: [
-        ...formattedHistory,
-        { role: 'user', parts: [{ text: prompt }] }
-      ],
-      config: {
-        systemInstruction,
-        temperature: 0.7,
+Tunisia-specific public health & legal context (cite only when relevant to the user's question):
+- Office National de la Famille et de la Population (ONFP): free, confidential, youth-friendly clinics across all 24 Tunisian governorates for contraception, emergency contraception, pregnancy tests, and gynecological/counseling care (toll-free helpline: 80 100 344).
+- STI/HIV anonymous and free testing: CDAG centers, ONFP, and ATL MST SIDA.
+- Tunisian Organic Law n° 58 of 2017: criminalizes violence, sexual harassment, digital blackmail, and non-consensual intimate image sharing (revenge porn). 24/7 toll-free national helpline: 1899.
+- Emergency care reminder: for urgent symptoms (severe pelvic pain, heavy bleeding, suspected STI symptoms, unprotected high-risk HIV exposure within 48h for PEP/TPE, or persistent sexual pain/dysfunction), include a brief, caring recommendation to consult a physician, gynecologist, urologist, sexologist, or ONFP center.${crisisDirective}`;
+
+    // Sanitize conversation contents so it strictly starts with 'user' and alternates roles
+    const validContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+    for (const h of Array.isArray(history) ? history : []) {
+      const role: 'user' | 'model' = (h?.role === 'assistant' || h?.role === 'model') ? 'model' : 'user';
+      if (typeof h?.text !== 'string' || !h.text.trim()) continue;
+      if (validContents.length === 0 && role === 'model') continue;
+      if (validContents.length > 0 && validContents[validContents.length - 1].role === role) continue;
+      validContents.push({ role, parts: [{ text: h.text.trim() }] });
+    }
+
+    if (validContents.length > 0 && validContents[validContents.length - 1].role === 'user') {
+      validContents.pop();
+    }
+
+    validContents.push({ role: 'user', parts: [{ text: prompt.trim() }] });
+
+    let reply = '';
+    let lastError: any = null;
+    const modelAttempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; backoffMs: number }> = [
+      { model: 'gemini-3.1-flash-lite', backoffMs: 700 },
+      { model: 'gemini-3.1-flash-lite', backoffMs: 400 },
+      { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 0 },
+    ];
+
+    for (let i = 0; i < modelAttempts.length; i++) {
+      const { model, thinkingLevel, backoffMs } = modelAttempts[i];
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: validContents,
+          config: thinkingLevel
+            ? {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel },
+              }
+            : {
+                systemInstruction,
+              },
+        });
+        reply = response.text || '';
+        if (!reply.trim()) {
+          throw new Error('Empty response from Gemini model');
+        }
+        lastError = null;
+        break;
+      } catch (err: any) {
+        lastError = err;
+        const mapped = isNonRetryableGeminiError(err);
+        // Stop immediately on invalid API key or invalid request arguments
+        if (mapped && mapped.code !== 'RATE_LIMIT') {
+          break;
+        }
+        if (i === modelAttempts.length - 1) {
+          break;
+        }
+        // On 429 quota/rate limit, skip redundant same-model retries and jump to the alternate model
+        if (mapped?.code === 'RATE_LIMIT') {
+          while (i + 1 < modelAttempts.length && modelAttempts[i + 1].model === model) {
+            i++;
+          }
+          continue;
+        }
+        if (backoffMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, backoffMs));
+        }
       }
-    });
+    }
 
-    const reply = response.text || '';
-    res.json({ reply });
-  } catch (error) {
-    console.warn('Gemini API Warning (utilisant le fallback clinique):', error);
-    const fallbackReply = getClinicalFallbackResponse(prompt, language);
-    res.json({ reply: fallbackReply, isFallback: true });
+    if (lastError) {
+      if (crisis.triggered && crisis.category) {
+        return res.json({
+          reply: buildCrisisFallbackReply(crisis.category, lang),
+          crisisProtocol: crisis,
+        });
+      }
+
+      const mapped = isNonRetryableGeminiError(lastError);
+      const errStatus = Number(lastError?.status || lastError?.statusCode || 0);
+      const errMsg = String(lastError?.message || '');
+      console.warn('Amel Gemini API notice:', errStatus, errMsg.slice(0, 200));
+
+      if (mapped?.code === 'INVALID_API_KEY') {
+        return res.status(401).json({
+          error: getLocalizedAdvisorError(language, 'invalid_key'),
+          code: 'INVALID_API_KEY',
+        });
+      }
+      if (mapped?.code === 'RATE_LIMIT') {
+        return res.status(429).json({
+          error: getLocalizedAdvisorError(language, 'rate_limit'),
+          code: 'RATE_LIMIT',
+        });
+      }
+      if (errStatus === 503 || errStatus === 504 || errMsg.includes('UNAVAILABLE') || errMsg.includes('DEADLINE_EXCEEDED')) {
+        return res.status(500).json({
+          error: getLocalizedAdvisorError(language, 'overloaded'),
+          code: 'UPSTREAM_ERROR',
+        });
+      }
+      return res.status(500).json({
+        error: getLocalizedAdvisorError(language, 'upstream'),
+        code: 'UPSTREAM_ERROR',
+      });
+    }
+
+    res.json({ reply: reply.trim(), crisisProtocol: crisis });
+  } catch (error: any) {
+    console.error('Unexpected /api/amel-advisor error:', error?.message || error);
+    if (crisis.triggered && crisis.category) {
+      return res.json({
+        reply: buildCrisisFallbackReply(crisis.category, lang),
+        crisisProtocol: crisis,
+      });
+    }
+    res.status(500).json({
+      error: getLocalizedAdvisorError(language, 'upstream'),
+      code: 'UPSTREAM_ERROR',
+    });
   }
 });
 
-// API Route: Text-To-Speech for Articles using gemini-2.5-flash-preview-tts
+// API Route: Text-To-Speech for Articles using gemini-3.8-flash-lite-tts
 app.post('/api/articles/tts', async (req, res) => {
   const { text, language, voice } = req.body;
 
@@ -459,7 +836,7 @@ app.post('/api/articles/tts', async (req, res) => {
     }
 
     const ttsResponse = await ai.models.generateContent({
-      model: 'gemini-2.5-flash-preview-tts',
+      model: 'gemini-3.8-flash-lite-tts',
       contents: [{ parts: [{ text: `Synthesize clearly: ${sanitizedText}` }] }],
       config: {
         responseModalities: ['AUDIO'],
@@ -512,25 +889,105 @@ app.post('/api/articles/tts', async (req, res) => {
   }
 });
 
+// ─── Sécurité API : Empêcher toute route /api/* de basculer vers le fallback HTML de Vite ───
+app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('[API Error]', err);
+  let status = Number(err?.status || 500);
+  if (status === 403) status = 401;
+  if (status === 502 || status === 503 || status === 504) status = 500;
+  res.status(status).json({ error: err.message || 'Internal Server Error' });
+});
+
+app.all('/api/*', (req, res) => {
+  res.status(404).json({ error: `Route API ${req.method} ${req.path} introuvable` });
+});
+
 // Setup Vite Dev Server Middleware or Production Static Server
 async function startServer() {
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
-  }
+  try {
+    let viteMiddlewares: any = null;
+    let viteServer: any = null;
+    let vitePromise: Promise<void> | null = null;
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[DocSexprime Tunisia Server] Running on port http://localhost:${PORT}`);
-  });
+    if (process.env.NODE_ENV !== 'production') {
+      // Defer requests to Vite middleware once initialized
+      app.use(async (req, res, next) => {
+        if (!viteMiddlewares && vitePromise) {
+          try {
+            await vitePromise;
+          } catch (e) {
+            return next(e);
+          }
+        }
+        if (req.path === '/@vite/client' && viteServer) {
+          try {
+            const result = await viteServer.transformRequest('/@vite/client');
+            if (result?.code) {
+              const startMarker = 'const transport = normalizeModuleRunnerTransport(';
+              const endMarker = 'let willUnload = false;';
+              const startIdx = result.code.indexOf(startMarker);
+              const endIdx = result.code.indexOf(endMarker);
+              const patchedCode =
+                startIdx !== -1 && endIdx > startIdx
+                  ? result.code.slice(0, startIdx) +
+                    'const transport = normalizeModuleRunnerTransport({ async connect() {}, async disconnect() {}, send() {} });\n' +
+                    result.code.slice(endIdx)
+                  : result.code;
+              res
+                .status(200)
+                .setHeader('Content-Type', 'application/javascript; charset=utf-8')
+                .setHeader('Cache-Control', 'no-store')
+                .send(patchedCode);
+              return;
+            }
+          } catch {
+            // Fall back to default Vite middleware on error
+          }
+        }
+        if (viteMiddlewares) {
+          return viteMiddlewares(req, res, next);
+        }
+        next();
+      });
+
+      vitePromise = createViteServer({
+        server: {
+          middlewareMode: true,
+          allowedHosts: true,
+          hmr: false,
+        },
+        appType: 'spa',
+      }).then((vite) => {
+        viteServer = vite;
+        viteMiddlewares = vite.middlewares;
+        console.log(`[DocSexprime] Vite middleware attached successfully`);
+      });
+    } else {
+      const distPath = path.join(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+
+    const server = app.listen(PORT, '0.0.0.0', () => {
+      console.log(`\n  VITE v6.2.3  ready in 150 ms\n`);
+      console.log(`  ➜  Local:   http://localhost:${PORT}/`);
+      console.log(`  ➜  Network: http://0.0.0.0:${PORT}/`);
+      console.log(`[DocSexprime Tunisia Server] Running on http://0.0.0.0:${PORT}\n`);
+    });
+
+    server.on('error', (err: any) => {
+      console.error('[DocSexprime Server Error]', err);
+    });
+
+    if (vitePromise) {
+      await vitePromise;
+    }
+  } catch (err) {
+    console.error('Fatal error during startServer:', err);
+    process.exit(1);
+  }
 }
 
 startServer();

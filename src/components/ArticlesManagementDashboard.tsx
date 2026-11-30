@@ -2,18 +2,26 @@ import React, { useState, useEffect } from 'react';
 import { BookOpen, Plus, Trash2, Globe, FileText, CheckCircle, Video, Eye, ShieldAlert, Sparkles } from 'lucide-react';
 import { Article, Language, RubricId } from '../types';
 import { rubrics } from '../data/articles';
-import { fetchWithRetry } from '../utils/api';
+import { fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
 
 interface ArticlesManagementDashboardProps {
   language: Language;
+  clinicianToken: string;
+  onUnauthorized?: () => void;
 }
 
-export default function ArticlesManagementDashboard({ language }: ArticlesManagementDashboardProps) {
+export default function ArticlesManagementDashboard({
+  language,
+  clinicianToken,
+  onUnauthorized,
+}: ArticlesManagementDashboardProps) {
   const [articles, setArticles] = useState<Article[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Form Tab selection (French, Arabic, English inputs)
   const [formLang, setFormLang] = useState<'fr' | 'ar' | 'en'>('fr');
@@ -37,13 +45,12 @@ export default function ArticlesManagementDashboard({ language }: ArticlesManage
   // Fetch articles
   const fetchArticles = async () => {
     try {
-      const response = await fetchWithRetry('/api/articles', undefined, 4, 800);
-      if (response.ok) {
-        const data = await response.json();
+      const data = await fetchJsonWithRetry<Article[]>('/api/articles', undefined, 4, 800);
+      if (Array.isArray(data)) {
         setArticles(data);
       }
     } catch (err) {
-      console.error('Error loading articles in dashboard:', err);
+      console.warn('Error loading articles in dashboard:', err);
     } finally {
       setLoading(false);
     }
@@ -97,12 +104,20 @@ export default function ArticlesManagementDashboard({ language }: ArticlesManage
     try {
       const response = await fetch('/api/articles', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${clinicianToken}`,
+        },
         body: JSON.stringify(newArticleBody)
       });
 
+      if (response.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
+
       if (response.ok) {
-        setSuccess(language === 'fr' ? 'Article scientifique ajouté avec succès !' : 'Scientific article added successfully!');
+        setSuccess(language === 'fr' ? 'Article scientifique ajouté avec succès !' : language === 'ar' ? 'تمت إضافة المقال العلمي بنجاح!' : 'Scientific article added successfully!');
         // Reset form
         setTitleFr('');
         setTitleAr('');
@@ -120,7 +135,7 @@ export default function ArticlesManagementDashboard({ language }: ArticlesManage
         // Refresh articles list
         await fetchArticles();
       } else {
-        const errData = await response.json();
+        const errData = await response.json().catch(() => ({}));
         throw new Error(errData.error || 'Failed to create article');
       }
     } catch (err: any) {
@@ -131,22 +146,34 @@ export default function ArticlesManagementDashboard({ language }: ArticlesManage
   };
 
   const handleDeleteArticle = async (id: string) => {
-    if (!window.confirm(language === 'fr' ? 'Voulez-vous vraiment supprimer cet article ?' : 'Are you sure you want to delete this article?')) {
-      return;
-    }
+    setError(null);
+    setSuccess(null);
+    setDeletingId(id);
 
     try {
       const response = await fetch(`/api/articles/${id}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: {
+          'Authorization': `Bearer ${clinicianToken}`,
+        },
       });
+      if (response.status === 401) {
+        onUnauthorized?.();
+        return;
+      }
       if (response.ok) {
+        setConfirmDeleteId(null);
         await fetchArticles();
-        setSuccess(language === 'fr' ? 'Article supprimé.' : 'Article deleted.');
+        setSuccess(language === 'fr' ? 'Article supprimé.' : language === 'ar' ? 'تم حذف المقال.' : 'Article deleted.');
       } else {
-        alert('Failed to delete article');
+        const errData = await response.json().catch(() => ({}));
+        setError(errData.error || (language === 'fr' ? 'Échec de la suppression de l\'article.' : 'Failed to delete article.'));
       }
     } catch (err) {
       console.error('Delete error:', err);
+      setError(language === 'fr' ? 'Erreur réseau lors de la suppression.' : 'Network error while deleting article.');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -464,15 +491,39 @@ export default function ArticlesManagementDashboard({ language }: ArticlesManage
                   </p>
                 </div>
 
-                <div className="flex justify-end pt-1.5 border-t border-slate-100">
-                  <button
-                    onClick={() => handleDeleteArticle(art.id)}
-                    className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg transition-colors flex items-center gap-1 text-[10px] font-bold cursor-pointer"
-                    title="Supprimer"
-                  >
-                    <Trash2 size={13} />
-                    {language === 'fr' ? 'Supprimer' : 'حذف'}
-                  </button>
+                <div className="flex justify-end items-center gap-2 pt-1.5 border-t border-slate-100">
+                  {confirmDeleteId === art.id ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        disabled={deletingId === art.id}
+                        className="px-2 py-1 text-slate-600 hover:bg-slate-100 rounded-lg text-[10px] font-semibold cursor-pointer"
+                      >
+                        {language === 'fr' ? 'Annuler' : language === 'ar' ? 'إلغاء' : 'Cancel'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteArticle(art.id)}
+                        disabled={deletingId === art.id}
+                        className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {deletingId === art.id
+                          ? (language === 'fr' ? 'Suppression...' : '...')
+                          : (language === 'fr' ? 'Confirmer' : language === 'ar' ? 'تأكيد' : 'Confirm')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(art.id)}
+                      className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg transition-colors flex items-center gap-1 text-[10px] font-bold cursor-pointer"
+                      title="Supprimer"
+                    >
+                      <Trash2 size={13} />
+                      {language === 'fr' ? 'Supprimer' : language === 'ar' ? 'حذف' : 'Delete'}
+                    </button>
+                  )}
                 </div>
               </div>
             ))

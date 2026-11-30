@@ -44,15 +44,17 @@ export const translations: Record<'fr' | 'ar' | 'en', TranslationSet> = {
     chat: "Parler à Amel (IA)",
     qa: "Questions/Réponses",
     quizzes: "Quiz Éducatifs",
+    decisions: "Que faire si...",
     map: "Centres d'Aide & Cartographie",
     quickExit: "Quitter d'Urgence",
     bookmarks: "Favoris",
     authModalTitle: "Accès Professionnels de Santé",
     authModalDesc: "Réservé aux sexologues cliniciens et médecins accrédités. Veuillez entrer votre code d'accès.",
-    authPasscodePlaceholder: "Code d'accès (ex: DOCSEXPRIME2026)",
+    authPasscodePlaceholder: "Entrez votre code d'accès clinicien",
     authUnlock: "Déverrouiller l'Espace Clinique",
     authLock: "Verrouiller la session",
-    exportData: "Exporter les données (JSON)"
+    exportData: "Exporter les données (JSON)",
+    cloudDrive: "Drive & Cloud"
   },
   ar: {
     title: "دوق سيكسبريم تونس",
@@ -97,15 +99,17 @@ export const translations: Record<'fr' | 'ar' | 'en', TranslationSet> = {
     chat: "استشارة أمل",
     qa: "أسئلة وأجوبة",
     quizzes: "الاختبارات",
+    decisions: "ماذا أفعل لو...",
     map: "دليل ومواقع المراكز",
     quickExit: "مغادرة سريعة وطوارئ",
     bookmarks: "المفضلة",
     authModalTitle: "فضاء خاص بمهنيي الصحة",
     authModalDesc: "مخصص لأطباء وأخصائيي علم الجنس المعتمدين. يرجى إدخال رمز الدخول المهني.",
-    authPasscodePlaceholder: "رمز الدخول (مثال: DOCSEXPRIME2026)",
+    authPasscodePlaceholder: "أدخل رمز الدخول المهني",
     authUnlock: "فتح الفضاء العيادي",
     authLock: "قفل الجلسة",
-    exportData: "تصدير البيانات (JSON)"
+    exportData: "تصدير البيانات (JSON)",
+    cloudDrive: "Drive والسحابة"
   },
   en: {
     title: "DocSexprime Tunisia",
@@ -150,14 +154,16 @@ export const translations: Record<'fr' | 'ar' | 'en', TranslationSet> = {
     chat: "Chat with Amel (AI)",
     qa: "Q&A Forum",
     quizzes: "Quizzes",
+    decisions: "What to do if...",
     map: "Clinic & Support Map",
     quickExit: "Quick Exit",
     bookmarks: "Bookmarks",
     authModalTitle: "Healthcare Professionals Access",
     authModalDesc: "Reserved for certified clinicians and doctors. Please enter your clinician access code.",
-    authPasscodePlaceholder: "Access code (e.g. DOCSEXPRIME2026)",
+    authPasscodePlaceholder: "Enter your clinician access code",
     authUnlock: "Unlock Clinician Portal",
     authLock: "Lock Session",
-    exportData: "Export Data (JSON)"
+    exportData: "Export Data (JSON)",
+    cloudDrive: "Cloud & Drive"
   }
 };

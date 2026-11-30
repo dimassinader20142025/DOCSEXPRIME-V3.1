@@ -1,34 +1,65 @@
 import React, { useState, useEffect } from 'react';
 import { Send, HelpCircle, CheckCircle, User, Calendar, MessageCircle, AlertCircle } from 'lucide-react';
-import { QAPair, Language } from '../types';
+import { QAPair, Language, CrisisDetectionResult, DirectoryStructureType } from '../types';
 import { translations } from '../data/translations';
-import { fetchWithRetry } from '../utils/api';
+import { fetchJsonWithRetry } from '../utils/api';
+import { detectCrisisProtocol } from '../utils/crisisProtocol';
+import CrisisBanner from './CrisisBanner';
 
 interface ForumQAProps {
   language: Language;
   initialQuestionId?: string | null;
   onClearInitialQuestion?: () => void;
+  onOpenDirectory?: (type?: DirectoryStructureType) => void;
 }
 
-export default function ForumQA({ language, initialQuestionId, onClearInitialQuestion }: ForumQAProps) {
-  const [questions, setQuestions] = useState<QAPair[]>([]);
+export default function ForumQA({
+  language,
+  initialQuestionId,
+  onClearInitialQuestion,
+  onOpenDirectory,
+}: ForumQAProps) {
+  const [questions, setQuestions] = useState<QAPair[]>(() => {
+    if (typeof window !== 'undefined') {
+      try {
+        const cached = localStorage.getItem('docsexprime_cache_questions');
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed)) return parsed;
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return [];
+  });
   const [questionText, setQuestionText] = useState('');
   const [authorAge, setAuthorAge] = useState<number | ''>('');
   const [authorGender, setAuthorGender] = useState('non_precise');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [activeTab, setActiveTab] = useState<'answered' | 'unanswered'>('answered');
   const [error, setError] = useState<string | null>(null);
+  const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
+  const [submittedCrisis, setSubmittedCrisis] = useState<CrisisDetectionResult | null>(null);
+
+  const liveCrisis = questionText.trim() ? detectCrisisProtocol(questionText) : null;
+  const activeCrisis =
+    liveCrisis?.triggered ? liveCrisis : submittedCrisis?.triggered ? submittedCrisis : null;
 
   // Fetch questions on load
   const fetchQuestions = async () => {
     try {
-      const response = await fetchWithRetry('/api/questions', undefined, 4, 800);
-      if (response.ok) {
-        const data = await response.json();
+      const data = await fetchJsonWithRetry<QAPair[]>('/api/questions', undefined, 4, 800);
+      if (Array.isArray(data)) {
         setQuestions(data);
+        try {
+          localStorage.setItem('docsexprime_cache_questions', JSON.stringify(data));
+        } catch {
+          // ignore storage errors
+        }
       }
     } catch (err) {
-      console.error("Error fetching questions:", err);
+      console.warn("Questions sync waiting for backend:", err);
     }
   };
 
@@ -70,8 +101,10 @@ export default function ForumQA({ language, initialQuestionId, onClearInitialQue
     e.preventDefault();
     if (!questionText.trim()) return;
 
+    const detection = detectCrisisProtocol(questionText);
     setIsSubmitting(true);
     setError(null);
+    setSubmitSuccess(null);
 
     try {
       const response = await fetch('/api/questions', {
@@ -86,21 +119,31 @@ export default function ForumQA({ language, initialQuestionId, onClearInitialQue
       });
 
       if (response.ok) {
+        setSubmittedCrisis(detection.triggered ? detection : null);
         setQuestionText('');
         setAuthorAge('');
         setAuthorGender('non_precise');
         await fetchQuestions();
         setActiveTab('unanswered');
-        alert(language === 'fr' 
-          ? "Votre question a été soumise avec succès de manière 100% anonyme ! Elle apparaîtra ici dès qu'un sexologue clinicien y aura répondu." 
-          : language === 'ar' 
-          ? "تم إرسال سؤالك بنجاح وبسرية تامة 100%! سيظهر في المنتدى فور إجابة طبيب أو أخصائي عيادي عليه." 
-          : "Your question has been successfully submitted 100% anonymously! It will appear here once a clinical sexologist answers it.");
+        setSubmitSuccess(
+          language === 'fr'
+            ? "Votre question a été soumise avec succès de manière 100% anonyme ! Elle apparaîtra ici dès qu'un sexologue clinicien y aura répondu."
+            : language === 'ar'
+            ? "تم إرسال سؤالك بنجاح وبسرية تامة 100%! سيظهر في المنتدى فور إجابة طبيب أو أخصائي عيادي عليه."
+            : "Your question has been successfully submitted 100% anonymously! It will appear here once a clinical sexologist answers it."
+        );
       } else {
         throw new Error('Failed to submit question');
       }
     } catch (err) {
-      setError(language === 'fr' ? "Erreur de soumission." : "فشل الإرسال.");
+      setSubmittedCrisis(detection.triggered ? detection : null);
+      setError(
+        language === 'fr'
+          ? "Erreur de soumission (vérifiez votre connexion internet)."
+          : language === 'ar'
+          ? "فشل الإرسال (تحقق من الاتصال بالإنترنت)."
+          : "Submission failed (please check your internet connection)."
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -206,9 +249,22 @@ export default function ForumQA({ language, initialQuestionId, onClearInitialQue
                 : translations[language].submitQuestion}
             </button>
           </div>
-          {error && <p className="text-xs text-red-500">{error}</p>}
+          {error && <p className="text-xs text-rose-600 font-medium">{error}</p>}
+          {submitSuccess && (
+            <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-medium">
+              {submitSuccess}
+            </div>
+          )}
         </form>
       </div>
+
+      {activeCrisis?.triggered && activeCrisis.category && (
+        <CrisisBanner
+          language={language}
+          category={activeCrisis.category}
+          onOpenDirectory={onOpenDirectory}
+        />
+      )}
 
       {/* Q&A Tabs */}
       <div className="space-y-4">
