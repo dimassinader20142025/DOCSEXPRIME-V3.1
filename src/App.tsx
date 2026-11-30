@@ -128,6 +128,16 @@ export default function App() {
   const [cloudDriveExports, setCloudDriveExports] = useState<DriveExportLogRecord[]>([]);
   const [savingQaToDrive, setSavingQaToDrive] = useState(false);
   const [qaDriveMessage, setQaDriveMessage] = useState('');
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+
+  // Listen for Google Maps Platform quota exceeded events at top level
+  useEffect(() => {
+    const handleQuotaExceeded = () => {
+      setMapsQuotaExceeded(true);
+    };
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
 
   // Verify Firestore connection on startup and subscribe to Firebase Auth state
   useEffect(() => {
@@ -642,7 +652,23 @@ export default function App() {
 
   return (
     <div id="app-root-container" className="min-h-screen bg-[#F8FAFC] text-slate-800 font-sans flex flex-col justify-between selection:bg-indigo-500/20 selection:text-indigo-900 pb-16 md:pb-0">
-      
+      {mapsQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
       {/* National Emergency Hotline Banner */}
       <div className="bg-gradient-to-r from-slate-950 via-indigo-950 to-slate-950 text-white text-[11px] py-1 px-4 text-center border-b border-indigo-900/40 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 mx-auto">

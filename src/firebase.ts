@@ -84,6 +84,11 @@ export const getAccessToken = async (): Promise<string | null> => {
   return cachedAccessToken;
 };
 
+export const getIdToken = async (): Promise<string | null> => {
+  if (!auth.currentUser) return null;
+  return auth.currentUser.getIdToken();
+};
+
 export const clearAccessToken = () => {
   cachedAccessToken = null;
 };

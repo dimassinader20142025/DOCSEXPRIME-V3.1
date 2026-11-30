@@ -18,6 +18,13 @@ import {
 } from './src/db.js';
 import { articles as staticArticles } from './src/data/articles.js';
 import { detectCrisisProtocol, buildCrisisFallbackReply } from './src/utils/crisisProtocol.js';
+import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
+import {
+  createUserJournalEntry,
+  deleteUserJournalEntry,
+  getOrCreateUser,
+  getUserJournalEntries,
+} from './src/db/users.ts';
 
 dotenv.config();
 
@@ -569,6 +576,81 @@ app.get('/api/export/qa', requireClinicianAuth, (_req, res) => {
   });
 });
 
+// ─── Routes API Journal Personnel (Cloud SQL + Firebase Auth) ────────────────
+app.get('/api/sql/journal', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const email = req.user!.email || '';
+    const displayName = typeof req.user!.name === 'string' ? req.user!.name : undefined;
+    await getOrCreateUser(uid, email, displayName);
+    const entries = await getUserJournalEntries(uid);
+    res.json({ entries });
+  } catch (error: any) {
+    console.error('Failed to fetch journal entries:', error);
+    res.status(500).json({ error: error?.message || 'Unable to load journal entries.' });
+  }
+});
+
+app.post('/api/sql/journal', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const email = req.user!.email || '';
+    const displayName = typeof req.user!.name === 'string' ? req.user!.name : undefined;
+    const { title, content, category, language, moodScore } = req.body || {};
+
+    if (typeof title !== 'string' || !title.trim() || title.trim().length > 200) {
+      return res.status(400).json({ error: 'Valid title is required (1-200 characters).' });
+    }
+    if (typeof content !== 'string' || !content.trim() || content.trim().length > 10000) {
+      return res.status(400).json({ error: 'Valid content is required (1-10000 characters).' });
+    }
+
+    const validCategory =
+      category === 'consultation' || category === 'wellbeing' ? category : 'personal';
+    const validLang = language === 'ar' || language === 'en' ? language : 'fr';
+    const parsedMood =
+      moodScore === undefined || moodScore === null
+        ? null
+        : Number.isInteger(Number(moodScore)) && Number(moodScore) >= 1 && Number(moodScore) <= 5
+        ? Number(moodScore)
+        : null;
+
+    const entry = await createUserJournalEntry(uid, email, {
+      title: title.trim(),
+      content: content.trim(),
+      category: validCategory,
+      language: validLang,
+      moodScore: parsedMood,
+      displayName,
+    });
+
+    res.status(201).json({ entry });
+  } catch (error: any) {
+    console.error('Failed to create journal entry:', error);
+    res.status(500).json({ error: error?.message || 'Unable to save journal entry.' });
+  }
+});
+
+app.delete('/api/sql/journal/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const entryId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(entryId) || entryId <= 0) {
+      return res.status(400).json({ error: 'Invalid entry ID.' });
+    }
+
+    const deleted = await deleteUserJournalEntry(uid, entryId);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Journal entry not found.' });
+    }
+
+    res.json({ success: true });
+  } catch (error: any) {
+    console.error('Failed to delete journal entry:', error);
+    res.status(500).json({ error: error?.message || 'Unable to delete journal entry.' });
+  }
+});
+
 function getLocalizedAdvisorError(
   language: string,
   kind: 'missing_key' | 'invalid_key' | 'rate_limit' | 'overloaded' | 'upstream'
@@ -887,6 +969,15 @@ app.post('/api/articles/tts', async (req, res) => {
       message: 'Erreur lors de la synthèse serveur, utilisation du moteur local.'
     });
   }
+});
+
+// API Route: Public browser Google Maps API key config (fallback if not set at Vite build time)
+app.get('/api/config/maps', (_req, res) => {
+  const apiKey =
+    process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() ||
+    process.env.GOOGLE_MAPS_API_KEY?.trim() ||
+    '';
+  res.json({ apiKey });
 });
 
 // ─── Sécurité API : Empêcher toute route /api/* de basculer vers le fallback HTML de Vite ───

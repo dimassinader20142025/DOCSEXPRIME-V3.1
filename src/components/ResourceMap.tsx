@@ -18,6 +18,7 @@ import {
   LocateFixed,
   Copy,
   X,
+  Route as RouteIcon,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -36,6 +37,10 @@ import {
   supportStructures,
   TUNISIAN_GOVERNORATE_CENTROIDS,
 } from '../data/directory';
+import TunisiaGoogleMap, {
+  StructureWithDistance,
+  UserLocationPoint,
+} from './TunisiaGoogleMap';
 
 interface ResourceMapProps {
   language: Language;
@@ -61,10 +66,6 @@ function calculateHaversineKm(
   return R * c;
 }
 
-interface StructureWithDistance extends SupportStructure {
-  distanceKm?: number;
-}
-
 export default function ResourceMap({
   language,
   initialFilterType = 'all',
@@ -73,6 +74,43 @@ export default function ResourceMap({
   const [selectedType, setSelectedType] = useState<string>(initialFilterType);
   const [selectedGov, setSelectedGov] = useState<string>('all');
   const [selectedCenterId, setSelectedCenterId] = useState<string | null>(null);
+  const [routeTargetId, setRouteTargetId] = useState<string | null>(null);
+  const [mapViewMode, setMapViewMode] = useState<'google' | 'vector'>('google');
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [mapsApiKey, setMapsApiKey] = useState<string>(
+    () => import.meta.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || ''
+  );
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mapsApiKey) return;
+    let active = true;
+    fetch('/api/config/maps')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { apiKey?: string } | null) => {
+        if (active && data?.apiKey) {
+          setMapsApiKey(data.apiKey);
+        }
+      })
+      .catch(() => {
+        // Offline or server unavailable; SVG fallback remains active
+      });
+    return () => {
+      active = false;
+    };
+  }, [mapsApiKey]);
 
   // Sync external filter jumps (e.g. from CrisisBanner or DecisionTrees)
   useEffect(() => {
@@ -80,12 +118,7 @@ export default function ResourceMap({
   }, [initialFilterType]);
 
   // Geolocation state
-  const [userCoords, setUserCoords] = useState<{
-    lat: number;
-    lng: number;
-    source: 'gps' | 'gov';
-    label?: string;
-  } | null>(null);
+  const [userCoords, setUserCoords] = useState<UserLocationPoint | null>(null);
   const [geoLoading, setGeoLoading] = useState(false);
   const [geoError, setGeoError] = useState<string | null>(null);
 
@@ -624,7 +657,10 @@ export default function ResourceMap({
               {userCoords && (
                 <button
                   type="button"
-                  onClick={() => setUserCoords(null)}
+                  onClick={() => {
+                    setUserCoords(null);
+                    setRouteTargetId(null);
+                  }}
                   className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
                   title={t.clearLocation}
                 >
@@ -798,7 +834,7 @@ export default function ResourceMap({
                   const isSelected = selectedCenterId === center.id;
                   const meta = getTypeMeta(center.type);
                   const isBookmarked = bookmarkedIds.includes(center.id);
-                  const osmUrl = `https://www.openstreetmap.org/directions?to=${center.lat},${center.lng}`;
+                  const googleMapsUrl = `https://www.google.com/maps/dir/?api=1&destination=${center.lat},${center.lng}`;
 
                   return (
                     <div
@@ -902,7 +938,7 @@ export default function ResourceMap({
                               <span>{t.callButton}</span>
                             </a>
                             <a
-                              href={osmUrl}
+                              href={googleMapsUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               onClick={(e) => e.stopPropagation()}
@@ -912,6 +948,29 @@ export default function ResourceMap({
                               <span>{t.directionsButton}</span>
                               <ExternalLink size={11} className="text-slate-400" />
                             </a>
+                            {userCoords && isOnline && Boolean(mapsApiKey) && mapViewMode === 'google' && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRouteTargetId(center.id);
+                                }}
+                                className={`font-semibold text-[11px] py-2 px-3 rounded-lg flex items-center justify-center gap-1 transition-colors cursor-pointer border ${
+                                  routeTargetId === center.id
+                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                                }`}
+                              >
+                                <RouteIcon size={12} />
+                                <span>
+                                  {language === 'ar'
+                                    ? 'رسم المسار'
+                                    : language === 'en'
+                                    ? 'Route'
+                                    : 'Tracer'}
+                                </span>
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={(e) => {
@@ -937,10 +996,10 @@ export default function ResourceMap({
           </div>
         </div>
 
-        {/* Right Column: Custom Interactive Map + Analytics (5 cols) */}
+        {/* Right Column: Interactive Google Map (with Offline SVG Fallback) + Analytics (5 cols) */}
         <div className="lg:col-span-5 space-y-6">
           <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm flex flex-col items-center justify-center relative overflow-hidden">
-            <div className="w-full flex justify-between items-center mb-3 pb-2 border-b border-slate-100 z-10">
+            <div className="w-full flex flex-wrap justify-between items-center gap-2 mb-3 pb-2 border-b border-slate-100 z-10">
               <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
                 <Globe size={14} className="text-indigo-600" />
                 {language === 'fr'
@@ -949,100 +1008,152 @@ export default function ResourceMap({
                   ? 'خريطة تونس التفاعلية'
                   : 'Interactive Map of Tunisia'}
               </h4>
-              <span className="text-[10px] font-bold text-slate-400 tabular-nums">
-                {filteredCenters.length} / {supportStructures.length}
-              </span>
-            </div>
-
-            <div className="relative w-full flex justify-center z-10 select-none">
-              <svg viewBox="0 0 280 480" className="w-full max-w-[280px] h-auto drop-shadow-md">
-                <path
-                  d="M 110,65 C 112,62 118,60 120,60 C 122,60 125,50 128,45 C 131,40 141,35 145,35 C 149,35 155,42 160,42 C 165,42 170,48 175,48 C 180,48 190,52 195,58 C 200,64 205,62 210,62 C 215,62 220,70 220,75 C 220,80 215,82 210,88 C 205,94 202,100 200,105 C 198,110 200,115 205,120 C 210,125 215,125 220,130 C 225,135 228,140 228,145 C 228,150 220,155 215,160 C 210,165 212,170 215,175 C 218,180 220,185 220,190 C 220,195 215,198 210,202 C 205,206 205,212 210,218 C 215,224 220,230 220,235 C 220,240 215,245 210,250 C 205,255 208,260 212,265 C 216,270 220,275 220,280 C 220,285 215,290 210,295 C 205,300 210,310 215,315 C 220,320 222,325 222,330 C 222,335 215,338 210,342 C 205,346 200,350 195,355 C 190,360 185,370 180,380 C 175,390 170,410 165,430 C 160,450 155,470 150,490 C 145,510 140,520 135,530 C 130,540 120,535 115,530 C 110,525 108,515 105,500 C 102,485 100,470 98,450 C 96,430 95,410 95,390 C 95,370 98,350 100,330 C 102,310 105,290 105,270 C 105,250 102,230 100,210 C 98,190 98,170 100,150 C 102,130 105,110 105,95 C 105,80 108,70 110,65 Z"
-                  fill="url(#tunisiaGradient)"
-                  stroke="#E2E8F0"
-                  strokeWidth="2"
-                />
-                <defs>
-                  <linearGradient id="tunisiaGradient" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#F1F5F9" />
-                    <stop offset="50%" stopColor="#EEF2F6" />
-                    <stop offset="100%" stopColor="#E2E8F0" />
-                  </linearGradient>
-                  <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
-                    <feGaussianBlur stdDeviation="3" result="blur" />
-                    <feComposite in="SourceGraphic" in2="blur" operator="over" />
-                  </filter>
-                </defs>
-
-                <text x="145" y="90" fontSize="10" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Tunis</text>
-                <text x="175" y="165" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Sousse</text>
-                <text x="178" y="300" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Sfax</text>
-                <text x="110" y="325" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Gafsa</text>
-                <text x="100" y="195" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Jendouba</text>
-
-                {userCoords && (
-                  <g>
-                    <circle
-                      cx={mapLongitudeToX(userCoords.lng)}
-                      cy={mapLatitudeToY(userCoords.lat)}
-                      r="9"
-                      fill="#0EA5E9"
-                      opacity="0.25"
-                    />
-                    <circle
-                      cx={mapLongitudeToX(userCoords.lng)}
-                      cy={mapLatitudeToY(userCoords.lat)}
-                      r="4"
-                      fill="#0284C7"
-                      stroke="#FFFFFF"
-                      strokeWidth="1.5"
-                    />
-                  </g>
-                )}
-
-                {filteredCenters.map((center) => {
-                  const cx = mapLongitudeToX(center.lng);
-                  const cy = mapLatitudeToY(center.lat);
-                  const isSelected = selectedCenterId === center.id;
-                  const color = getTypeMeta(center.type).pinColor;
-
-                  return (
-                    <g
-                      key={center.id}
-                      className="cursor-pointer group"
-                      onClick={() => setSelectedCenterId(center.id)}
+              <div className="flex items-center gap-2">
+                {isOnline && Boolean(mapsApiKey) && (
+                  <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[10px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setMapViewMode('google')}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                        mapViewMode === 'google'
+                          ? 'bg-white text-indigo-700 shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
                     >
-                      {isSelected && (
-                        <circle
-                          cx={cx}
-                          cy={cy}
-                          r="16"
-                          fill={color}
-                          opacity="0.25"
-                          className="animate-ping"
-                        />
-                      )}
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={isSelected ? '11' : '8'}
-                        fill={color}
-                        opacity={isSelected ? '0.35' : '0.15'}
-                      />
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={isSelected ? '6' : '4.5'}
-                        fill={color}
-                        stroke="#FFFFFF"
-                        strokeWidth="1.5"
-                        filter={isSelected ? 'url(#glow)' : undefined}
-                      />
-                    </g>
-                  );
-                })}
-              </svg>
+                      Google Maps
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMapViewMode('vector')}
+                      className={`px-2 py-0.5 rounded-md cursor-pointer transition-colors ${
+                        mapViewMode === 'vector'
+                          ? 'bg-white text-indigo-700 shadow-xs'
+                          : 'text-slate-500 hover:text-slate-800'
+                      }`}
+                    >
+                      {language === 'ar' ? 'خريطة خفيفة' : language === 'en' ? 'Vector' : 'Vecteur'}
+                    </button>
+                  </div>
+                )}
+                <span className="text-[10px] font-bold text-slate-400 tabular-nums">
+                  {filteredCenters.length} / {supportStructures.length}
+                </span>
+              </div>
             </div>
+
+            {(() => {
+              const offlineVectorMap = (
+                <div className="relative w-full flex justify-center z-10 select-none">
+                  <svg viewBox="0 0 280 480" className="w-full max-w-[280px] h-auto drop-shadow-md">
+                    <path
+                      d="M 110,65 C 112,62 118,60 120,60 C 122,60 125,50 128,45 C 131,40 141,35 145,35 C 149,35 155,42 160,42 C 165,42 170,48 175,48 C 180,48 190,52 195,58 C 200,64 205,62 210,62 C 215,62 220,70 220,75 C 220,80 215,82 210,88 C 205,94 202,100 200,105 C 198,110 200,115 205,120 C 210,125 215,125 220,130 C 225,135 228,140 228,145 C 228,150 220,155 215,160 C 210,165 212,170 215,175 C 218,180 220,185 220,190 C 220,195 215,198 210,202 C 205,206 205,212 210,218 C 215,224 220,230 220,235 C 220,240 215,245 210,250 C 205,255 208,260 212,265 C 216,270 220,275 220,280 C 220,285 215,290 210,295 C 205,300 210,310 215,315 C 220,320 222,325 222,330 C 222,335 215,338 210,342 C 205,346 200,350 195,355 C 190,360 185,370 180,380 C 175,390 170,410 165,430 C 160,450 155,470 150,490 C 145,510 140,520 135,530 C 130,540 120,535 115,530 C 110,525 108,515 105,500 C 102,485 100,470 98,450 C 96,430 95,410 95,390 C 95,370 98,350 100,330 C 102,310 105,290 105,270 C 105,250 102,230 100,210 C 98,190 98,170 100,150 C 102,130 105,110 105,95 C 105,80 108,70 110,65 Z"
+                      fill="url(#tunisiaGradient)"
+                      stroke="#E2E8F0"
+                      strokeWidth="2"
+                    />
+                    <defs>
+                      <linearGradient id="tunisiaGradient" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="0%" stopColor="#F1F5F9" />
+                        <stop offset="50%" stopColor="#EEF2F6" />
+                        <stop offset="100%" stopColor="#E2E8F0" />
+                      </linearGradient>
+                      <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+                        <feGaussianBlur stdDeviation="3" result="blur" />
+                        <feComposite in="SourceGraphic" in2="blur" operator="over" />
+                      </filter>
+                    </defs>
+
+                    <text x="145" y="90" fontSize="10" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Tunis</text>
+                    <text x="175" y="165" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Sousse</text>
+                    <text x="178" y="300" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Sfax</text>
+                    <text x="110" y="325" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Gafsa</text>
+                    <text x="100" y="195" fontSize="9" fill="#94A3B8" fontWeight="bold" textAnchor="middle">Jendouba</text>
+
+                    {userCoords && (
+                      <g>
+                        <circle
+                          cx={mapLongitudeToX(userCoords.lng)}
+                          cy={mapLatitudeToY(userCoords.lat)}
+                          r="9"
+                          fill="#0EA5E9"
+                          opacity="0.25"
+                        />
+                        <circle
+                          cx={mapLongitudeToX(userCoords.lng)}
+                          cy={mapLatitudeToY(userCoords.lat)}
+                          r="4"
+                          fill="#0284C7"
+                          stroke="#FFFFFF"
+                          strokeWidth="1.5"
+                        />
+                      </g>
+                    )}
+
+                    {filteredCenters.map((center) => {
+                      const cx = mapLongitudeToX(center.lng);
+                      const cy = mapLatitudeToY(center.lat);
+                      const isSelected = selectedCenterId === center.id;
+                      const color = getTypeMeta(center.type).pinColor;
+
+                      return (
+                        <g
+                          key={center.id}
+                          className="cursor-pointer group"
+                          onClick={() => setSelectedCenterId(center.id)}
+                        >
+                          {isSelected && (
+                            <circle
+                              cx={cx}
+                              cy={cy}
+                              r="16"
+                              fill={color}
+                              opacity="0.25"
+                              className="animate-ping"
+                            />
+                          )}
+                          <circle
+                            cx={cx}
+                            cy={cy}
+                            r={isSelected ? '11' : '8'}
+                            fill={color}
+                            opacity={isSelected ? '0.35' : '0.15'}
+                          />
+                          <circle
+                            cx={cx}
+                            cy={cy}
+                            r={isSelected ? '6' : '4.5'}
+                            fill={color}
+                            stroke="#FFFFFF"
+                            strokeWidth="1.5"
+                            filter={isSelected ? 'url(#glow)' : undefined}
+                          />
+                        </g>
+                      );
+                    })}
+                  </svg>
+                </div>
+              );
+
+              if (isOnline && Boolean(mapsApiKey) && mapViewMode === 'google') {
+                return (
+                  <TunisiaGoogleMap
+                    apiKey={mapsApiKey}
+                    language={language}
+                    centers={filteredCenters}
+                    selectedCenterId={selectedCenterId}
+                    onSelectCenter={setSelectedCenterId}
+                    userCoords={userCoords}
+                    getTypeMeta={getTypeMeta}
+                    routeTargetId={routeTargetId}
+                    onRequestRoute={(id) => setRouteTargetId(id)}
+                    onClearRoute={() => setRouteTargetId(null)}
+                    fallbackView={offlineVectorMap}
+                  />
+                );
+              }
+
+              return offlineVectorMap;
+            })()}
 
             {/* Map Legend for all 5 types */}
             <div className="w-full mt-4 p-3 bg-slate-50 rounded-xl border border-slate-100 space-y-2 text-[11px] z-10">

@@ -20,8 +20,10 @@ import {
   CheckCircle2,
   AlertCircle,
   X,
+  Heart,
 } from 'lucide-react';
 import { Language } from '../types';
+import { getIdToken } from '../firebase';
 import GoogleSignInButton from './GoogleSignInButton';
 import ConfirmActionModal from './ConfirmActionModal';
 import {
@@ -81,9 +83,28 @@ export default function GoogleDriveWorkspace({
   onTokenInvalidated,
   onOpenArticle,
 }: GoogleDriveWorkspaceProps) {
-  const [activeSubTab, setActiveSubTab] = useState<'notes' | 'drive' | 'bookmarks'>('notes');
+  const [activeSubTab, setActiveSubTab] = useState<'notes' | 'journal' | 'drive' | 'bookmarks'>('notes');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Personal Wellness Journal state (authenticated backend persistence)
+  interface JournalEntryItem {
+    id: number;
+    title: string;
+    content: string;
+    category: string;
+    language: string;
+    moodScore: number | null;
+    createdAt: string;
+  }
+  const [journalEntries, setJournalEntries] = useState<JournalEntryItem[]>([]);
+  const [journalLoading, setJournalLoading] = useState(false);
+  const [journalError, setJournalError] = useState<string | null>(null);
+  const [journalTitle, setJournalTitle] = useState('');
+  const [journalContent, setJournalContent] = useState('');
+  const [journalCategory, setJournalCategory] = useState<'personal' | 'consultation' | 'wellbeing'>('wellbeing');
+  const [journalMood, setJournalMood] = useState<number>(4);
+  const [savingJournal, setSavingJournal] = useState(false);
 
   // Notes editor state
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -147,6 +168,7 @@ export default function GoogleDriveWorkspace({
       : 'Vos notes et favoris cloud sont synchronisés. Pour parcourir, importer ou sauvegarder des fichiers sur Google Drive, confirmez la connexion Google.',
     disconnect: isAr ? 'تسجيل الخروج' : isEn ? 'Sign out' : 'Déconnexion',
     tabNotes: isAr ? 'الملاحظات السحابية' : isEn ? 'Cloud Notes' : 'Notes Cloud',
+    tabJournal: isAr ? 'دفتر المتابعة' : isEn ? 'Wellness Journal' : 'Journal de suivi',
     tabDrive: isAr ? 'ملفات Google Drive' : isEn ? 'Google Drive Files' : 'Explorateur Drive',
     tabBookmarks: isAr ? 'المفضلة والسجل' : isEn ? 'Bookmarks & Logs' : 'Favoris & Historique',
   };
@@ -154,6 +176,34 @@ export default function GoogleDriveWorkspace({
   const showToast = (type: 'success' | 'error', text: string) => {
     setStatusMessage({ type, text });
   };
+
+  const loadJournalEntries = useCallback(async () => {
+    if (!user) return;
+    setJournalLoading(true);
+    setJournalError(null);
+    try {
+      const idToken = await getIdToken();
+      if (!idToken) return;
+      const res = await fetch('/api/sql/journal', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (!res.ok) {
+        throw new Error('load_failed');
+      }
+      const data = await res.json();
+      setJournalEntries(Array.isArray(data.entries) ? data.entries : []);
+    } catch {
+      setJournalError(
+        isAr
+          ? 'تعذر تحميل دفتر المتابعة حالياً. يرجى المحاولة لاحقاً.'
+          : isEn
+          ? 'Unable to load your journal right now. Please try again.'
+          : 'Impossible de charger votre journal pour le moment. Veuillez réessayer.'
+      );
+    } finally {
+      setJournalLoading(false);
+    }
+  }, [user, isAr, isEn]);
 
   const loadDriveFiles = useCallback(async () => {
     if (!accessToken) return;
@@ -180,6 +230,12 @@ export default function GoogleDriveWorkspace({
       void loadDriveFiles();
     }
   }, [user, accessToken, activeSubTab, loadDriveFiles]);
+
+  useEffect(() => {
+    if (user && activeSubTab === 'journal') {
+      void loadJournalEntries();
+    }
+  }, [user, activeSubTab, loadJournalEntries]);
 
   const handleLoginClick = async () => {
     setIsLoggingIn(true);
@@ -614,12 +670,99 @@ export default function GoogleDriveWorkspace({
         ? `سيتم إزالة السجل "${rec.fileName}" من قائمة السجل فقط (لن يُحذف الملف من Google Drive).`
         : isEn
         ? `Remove "${rec.fileName}" from your export history list? The file itself in Google Drive will not be deleted.`
-        : `Retirer « ${rec.fileName} » de votre historique Firestore ? Le fichier sur Google Drive ne sera pas supprimé.`,
+        : `Retirer « ${rec.fileName} » de votre historique ? Le fichier sur Google Drive ne sera pas supprimé.`,
       confirmLabel: isAr ? 'إزالة' : isEn ? 'Remove' : 'Retirer',
       variant: 'danger',
       action: async () => {
         await deleteDriveExportRecord(user.uid, rec.id);
         showToast('success', isAr ? 'تمت إزالة السجل.' : isEn ? 'Log removed.' : 'Entrée retirée.');
+      },
+    });
+  };
+
+  const handleSaveJournalEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    if (!journalTitle.trim() || !journalContent.trim()) {
+      showToast(
+        'error',
+        isAr
+          ? 'يرجى إدخال عنوان ومحتوى.'
+          : isEn
+          ? 'Please enter a title and reflection.'
+          : 'Veuillez saisir un titre et un texte.'
+      );
+      return;
+    }
+
+    setSavingJournal(true);
+    try {
+      const idToken = await getIdToken();
+      if (!idToken) throw new Error('auth_required');
+      const res = await fetch('/api/sql/journal', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          title: journalTitle.trim(),
+          content: journalContent.trim(),
+          category: journalCategory,
+          language,
+          moodScore: journalMood,
+        }),
+      });
+      if (!res.ok) throw new Error('save_failed');
+      setJournalTitle('');
+      setJournalContent('');
+      showToast(
+        'success',
+        isAr ? 'تم حفظ الإدخال.' : isEn ? 'Journal entry saved.' : 'Entrée enregistrée.'
+      );
+      await loadJournalEntries();
+    } catch {
+      showToast(
+        'error',
+        isAr
+          ? 'تعذر الحفظ حالياً. يرجى المحاولة مرة أخرى.'
+          : isEn
+          ? 'Unable to save entry right now.'
+          : 'Impossible d\'enregistrer cette entrée pour le moment.'
+      );
+    } finally {
+      setSavingJournal(false);
+    }
+  };
+
+  const requestDeleteJournalEntry = (entry: JournalEntryItem) => {
+    if (!user) return;
+    setConfirmState({
+      title: isAr
+        ? 'حذف هذه الصفحة من الدفتر؟'
+        : isEn
+        ? 'Delete journal entry?'
+        : 'Supprimer cette entrée du journal ?',
+      description: isAr
+        ? `هل تريد حذف "${entry.title}" نهائياً؟`
+        : isEn
+        ? `Are you sure you want to permanently delete "${entry.title}"?`
+        : `Voulez-vous supprimer définitivement l'entrée « ${entry.title} » ?`,
+      confirmLabel: isAr ? 'حذف' : isEn ? 'Delete' : 'Supprimer',
+      variant: 'danger',
+      action: async () => {
+        const idToken = await getIdToken();
+        if (!idToken) throw new Error('auth_required');
+        const res = await fetch(`/api/sql/journal/${entry.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (!res.ok) throw new Error('delete_failed');
+        showToast(
+          'success',
+          isAr ? 'تم حذف الإدخال.' : isEn ? 'Entry deleted.' : 'Entrée supprimée.'
+        );
+        await loadJournalEntries();
       },
     });
   };
@@ -785,6 +928,18 @@ export default function GoogleDriveWorkspace({
             </button>
             <button
               type="button"
+              onClick={() => setActiveSubTab('journal')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
+                activeSubTab === 'journal'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Heart size={14} />
+              {t.tabJournal}
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveSubTab('drive')}
               className={`px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-all cursor-pointer ${
                 activeSubTab === 'drive'
@@ -808,6 +963,193 @@ export default function GoogleDriveWorkspace({
               {t.tabBookmarks} ({bookmarks.length + driveExports.length})
             </button>
           </div>
+
+          {/* 1b. Personal Wellness Journal */}
+          {activeSubTab === 'journal' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              <form
+                onSubmit={handleSaveJournalEntry}
+                className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-4 h-fit"
+              >
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Heart size={16} className="text-rose-500" />
+                  {isAr
+                    ? 'إضافة تدوينة متابعة شخصية'
+                    : isEn
+                    ? 'New Wellness Reflection'
+                    : 'Nouvelle entrée de suivi'}
+                </h3>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      {isAr ? 'العنوان' : isEn ? 'Title' : 'Titre'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={200}
+                      value={journalTitle}
+                      onChange={(e) => setJournalTitle(e.target.value)}
+                      placeholder={
+                        isAr
+                          ? 'مثال: حالتي اليوم أو تساؤلاتي'
+                          : isEn
+                          ? 'e.g., Weekly check-in or consultation thoughts'
+                          : 'Ex. Bilan de la semaine ou questions à aborder'
+                      }
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        {isAr ? 'الموضوع' : isEn ? 'Category' : 'Catégorie'}
+                      </label>
+                      <select
+                        value={journalCategory}
+                        onChange={(e) =>
+                          setJournalCategory(e.target.value as 'personal' | 'consultation' | 'wellbeing')
+                        }
+                        className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value="wellbeing">
+                          {isAr ? 'الرفاه النفسي' : isEn ? 'Well-being' : 'Bien-être'}
+                        </option>
+                        <option value="personal">
+                          {isAr ? 'شخصي' : isEn ? 'Personal' : 'Personnel'}
+                        </option>
+                        <option value="consultation">
+                          {isAr ? 'تحضير استشارة' : isEn ? 'Consultation' : 'Consultation'}
+                        </option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        {isAr ? 'المزاج (1-5)' : isEn ? 'Mood (1-5)' : 'Sérénité (1-5)'}
+                      </label>
+                      <select
+                        value={journalMood}
+                        onChange={(e) => setJournalMood(Number(e.target.value))}
+                        className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        <option value={5}>5 / 5</option>
+                        <option value={4}>4 / 5</option>
+                        <option value={3}>3 / 5</option>
+                        <option value={2}>2 / 5</option>
+                        <option value={1}>1 / 5</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      {isAr ? 'المحتوى' : isEn ? 'Reflection' : 'Contenu'}
+                    </label>
+                    <textarea
+                      rows={5}
+                      maxLength={10000}
+                      value={journalContent}
+                      onChange={(e) => setJournalContent(e.target.value)}
+                      placeholder={
+                        isAr
+                          ? 'دوّن مشاعرك أو أسئلتك الخاصة...'
+                          : isEn
+                          ? 'Write your private thoughts or questions...'
+                          : 'Notez vos ressentis, questions ou objectifs en toute confidentialité...'
+                      }
+                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 resize-y"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={savingJournal}
+                  className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Save size={14} />
+                  {savingJournal
+                    ? isAr
+                      ? 'جاري الحفظ...'
+                      : isEn
+                      ? 'Saving...'
+                      : 'Enregistrement...'
+                    : isAr
+                    ? 'حفظ في الدفتر'
+                    : isEn
+                    ? 'Save Entry'
+                    : 'Enregistrer dans le journal'}
+                </button>
+              </form>
+
+              <div className="lg:col-span-7 space-y-3">
+                {journalError && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-center justify-between gap-3 text-xs text-amber-800">
+                    <span>{journalError}</span>
+                    <button
+                      type="button"
+                      onClick={() => void loadJournalEntries()}
+                      className="px-3 py-1.5 rounded-lg bg-white border border-amber-200 font-semibold hover:bg-amber-100 cursor-pointer shrink-0"
+                    >
+                      {isAr ? 'إعادة المحاولة' : isEn ? 'Retry' : 'Réessayer'}
+                    </button>
+                  </div>
+                )}
+
+                {journalLoading ? (
+                  <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-xs text-slate-500">
+                    {isAr
+                      ? 'جاري تحميل دفتر المتابعة...'
+                      : isEn
+                      ? 'Loading your journal...'
+                      : 'Chargement de votre journal...'}
+                  </div>
+                ) : journalEntries.length === 0 && !journalError ? (
+                  <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center text-xs text-slate-500">
+                    {isAr
+                      ? 'لا توجد تدوينات بعد.'
+                      : isEn
+                      ? 'No journal entries yet.'
+                      : 'Aucune entrée dans votre journal pour le moment.'}
+                  </div>
+                ) : (
+                  journalEntries.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="font-bold text-sm text-slate-900">{entry.title}</h4>
+                            {entry.moodScore !== null && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-50 text-rose-700">
+                                {entry.moodScore}/5
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            {entry.category} • {new Date(entry.createdAt).toLocaleDateString()}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => requestDeleteJournalEntry(entry)}
+                          className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                      <p className="text-xs text-slate-700 whitespace-pre-wrap leading-relaxed bg-slate-50 rounded-xl p-3 border border-slate-100">
+                        {entry.content}
+                      </p>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
 
           {/* 1. Cloud Notes + Backup to Drive */}
           {activeSubTab === 'notes' && (
