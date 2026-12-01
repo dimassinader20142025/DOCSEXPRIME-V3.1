@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { Send, Sparkles, Loader2, RefreshCw, AlertTriangle, Volume2, VolumeX, Square } from 'lucide-react';
 import { ChatMessage, CrisisDetectionResult, DirectoryStructureType, Language } from '../types';
 import { translations } from '../data/translations';
-import { fetchJsonWithRetry } from '../utils/api';
+import { apiUrl, fetchJsonWithRetry } from '../utils/api';
 import { detectCrisisProtocol, buildCrisisFallbackReply } from '../utils/crisisProtocol';
 import MarkdownMessage from './MarkdownMessage';
 import CrisisBanner from './CrisisBanner';
@@ -301,7 +301,7 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
     try {
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 15000);
-      const response = await fetch('/api/articles/tts', {
+      const response = await fetch(apiUrl('/api/articles/tts'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

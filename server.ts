@@ -48,6 +48,40 @@ function getGenAI() {
 const app = express();
 app.use(express.json());
 
+// CORS allowlist for external static frontends (e.g. InfinityFree custom domain)
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://docsexprime-tunisie.site',
+  'https://www.docsexprime-tunisie.site',
+  'http://docsexprime-tunisie.site',
+  'http://www.docsexprime-tunisie.site',
+  'https://docsexprime-tunisie.site.je',
+  'https://www.docsexprime-tunisie.site.je',
+  'http://docsexprime-tunisie.site.je',
+  'http://www.docsexprime-tunisie.site.je',
+];
+const envAllowedOrigins = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim().toLowerCase().replace(/\/+$/, ''))
+  .filter(Boolean);
+const allowedOriginsSet = new Set([
+  ...DEFAULT_ALLOWED_ORIGINS,
+  ...envAllowedOrigins,
+]);
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && allowedOriginsSet.has(origin.toLowerCase().replace(/\/+$/, ''))) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
 // AI Studio dev server runs on DEFAULT_APP_PORT=3000 behind NGINX (8080); Cloud Run injects PORT=8080
 function getPort(): number {
   const portArgIndex = process.argv.indexOf('--port');

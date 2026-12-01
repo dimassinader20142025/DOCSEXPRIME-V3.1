@@ -3,22 +3,32 @@
  * Prevents transient "Failed to fetch" or HTML fallback errors during cold-starts or server compilation.
  */
 
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) {
+    return path;
+  }
+  const base = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
 export async function fetchWithRetry(
   url: string,
   options?: RequestInit,
   retries = 5,
   delay = 800
 ): Promise<Response> {
+  const resolvedUrl = apiUrl(url);
   let lastError: any = null;
 
   for (let i = 0; i < retries; i++) {
     try {
-      const response = await fetch(url, options);
+      const response = await fetch(resolvedUrl, options);
       const contentType = response.headers.get('content-type') || '';
 
       // If an API endpoint returns HTML (status 200 SPA fallback during server boot), retry!
-      if (url.includes('/api/') && contentType.includes('text/html')) {
-        lastError = new Error(`Received HTML fallback for API route ${url} (server is booting)`);
+      if (resolvedUrl.includes('/api/') && contentType.includes('text/html')) {
+        lastError = new Error(`Received HTML fallback for API route ${resolvedUrl} (server is booting)`);
       } else if (response.ok) {
         return response;
       } else if (response.status >= 500) {
@@ -36,7 +46,7 @@ export async function fetchWithRetry(
     await new Promise((resolve) => setTimeout(resolve, backoffDelay));
   }
 
-  throw lastError || new Error(`Failed to fetch ${url} after ${retries} attempts`);
+  throw lastError || new Error(`Failed to fetch ${resolvedUrl} after ${retries} attempts`);
 }
 
 /**
@@ -48,11 +58,12 @@ export async function fetchJsonWithRetry<T = any>(
   retries = 5,
   delay = 800
 ): Promise<T> {
+  const resolvedUrl = apiUrl(url);
   let lastError: any = null;
 
   for (let i = 0; i < retries; i++) {
     try {
-      const response = await fetch(url, {
+      const response = await fetch(resolvedUrl, {
         ...options,
         headers: {
           'Accept': 'application/json',
@@ -64,7 +75,7 @@ export async function fetchJsonWithRetry<T = any>(
 
       if (response.ok) {
         if (contentType.includes('text/html')) {
-          lastError = new Error(`Received HTML instead of JSON for ${url} (server is booting)`);
+          lastError = new Error(`Received HTML instead of JSON for ${resolvedUrl} (server is booting)`);
         } else {
           const text = await response.text();
           const trimmed = text.trim();

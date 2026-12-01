@@ -24,7 +24,7 @@ import {
 import { RubricId, Article, Language } from '../types';
 import { rubrics, articles as staticArticles } from '../data/articles';
 import { translations } from '../data/translations';
-import { fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
+import { apiUrl, fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
 import MarkdownMessage from './MarkdownMessage';
 
 /** Helper transformant n'importe quel lien YouTube en URL d'intégration propre sans cookies tiers */
@@ -204,7 +204,7 @@ export default function ArticlesSection({
 
       setTtsLoading(true);
       try {
-        const response = await fetch('/api/articles/tts', {
+        const response = await fetch(apiUrl('/api/articles/tts'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

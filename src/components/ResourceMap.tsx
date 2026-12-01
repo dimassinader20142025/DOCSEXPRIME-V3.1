@@ -41,6 +41,7 @@ import TunisiaGoogleMap, {
   StructureWithDistance,
   UserLocationPoint,
 } from './TunisiaGoogleMap';
+import { apiUrl } from '../utils/api';
 
 interface ResourceMapProps {
   language: Language;
@@ -97,7 +98,7 @@ export default function ResourceMap({
   useEffect(() => {
     if (mapsApiKey) return;
     let active = true;
-    fetch('/api/config/maps')
+    fetch(apiUrl('/api/config/maps'))
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { apiKey?: string } | null) => {
         if (active && data?.apiKey) {

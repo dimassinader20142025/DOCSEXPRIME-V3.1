@@ -3,7 +3,7 @@ import { HelpCircle, AlertCircle, CheckSquare, MessageSquare, Clipboard, BookOpe
 import { QAPair, Language } from '../types';
 import ArticlesManagementDashboard from './ArticlesManagementDashboard';
 import ClinicalGuidesLibrary from './ClinicalGuidesLibrary';
-import { fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
+import { apiUrl, fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
 
 interface ClinicianDashboardProps {
   language: Language;
@@ -195,7 +195,7 @@ export default function ClinicianDashboard({
     setSuccessMessage(null);
 
     try {
-      const response = await fetch(`/api/questions/${selectedQuestionId}/answer`, {
+      const response = await fetch(apiUrl(`/api/questions/${selectedQuestionId}/answer`), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -1,8 +1,12 @@
 node_modules/
 build/
 dist/
+dev-dist/
 coverage/
 .DS_Store
 *.log
+*.sqlite*
+.snapshots/
+.gmp_cache/
 .env*
 !.env.example
