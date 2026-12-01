@@ -18,10 +18,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
 
       - name: TypeScript check
         run: npm run lint
@@ -40,11 +39,14 @@ jobs:
           password: ${{ secrets.INFINITYFREE_FTP_PASSWORD }}
           protocol: ftps
           port: 21
+          security: loose
+          timeout: 180000
           local-dir: ./dist/
           server-dir: /htdocs/
           exclude: |
             **/.git*
             **/.git*/**
             **/node_modules/**
+            **/assets/aistudio/**
             server.cjs
             server.cjs.map
