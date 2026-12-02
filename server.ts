@@ -611,6 +611,13 @@ app.post('/api/auth/clinician/logout', (req, res) => {
   res.json({ success: true });
 });
 
+app.get('/api/auth/clinician/verify', requireClinicianAuth, (_req, res) => {
+  res.json({
+    valid: true,
+    sessionSecretSource: SESSION_SECRET_SOURCE,
+  });
+});
+
 // ─── Route Export Données Cliniques (JSON - Protégée) ─────────────────────────
 app.get('/api/export/qa', requireClinicianAuth, (_req, res) => {
   const questions = getAllQuestions().map(dbRowToQAPair);
@@ -664,11 +671,14 @@ interface ProbeTargetResult {
   corsAllowed: boolean | null;
   clinicianConfigured: boolean | null;
   articlesCount: number | null;
+  tokenAccepted: boolean | null;
+  remoteSecretSource: string | null;
   error?: string;
 }
 
 async function probeAllowedTarget(
-  target: (typeof DIAGNOSTIC_ALLOWED_TARGETS)[number]
+  target: (typeof DIAGNOSTIC_ALLOWED_TARGETS)[number],
+  bearerToken: string | null
 ): Promise<ProbeTargetResult> {
   const start = Date.now();
   try {
@@ -681,13 +691,15 @@ async function probeAllowedTarget(
         ok: res.ok,
         httpStatus: res.status,
         latencyMs: Date.now() - start,
-        corsAllowed: null as boolean | null,
-        clinicianConfigured: null as boolean | null,
-        articlesCount: null as number | null,
+        corsAllowed: null,
+        clinicianConfigured: null,
+        articlesCount: null,
+        tokenAccepted: null,
+        remoteSecretSource: null,
       };
     }
 
-    const [statusRes, articlesRes] = await Promise.all([
+    const [statusRes, articlesRes, verifyRes] = await Promise.all([
       fetch(`${target.url}/api/auth/clinician/status`, {
         headers: { Origin: CORS_PROBE_ORIGIN },
         signal: AbortSignal.timeout(8000),
@@ -696,12 +708,31 @@ async function probeAllowedTarget(
         headers: { Origin: CORS_PROBE_ORIGIN },
         signal: AbortSignal.timeout(8000),
       }),
+      bearerToken
+        ? fetch(`${target.url}/api/auth/clinician/verify`, {
+            headers: {
+              Origin: CORS_PROBE_ORIGIN,
+              Authorization: `Bearer ${bearerToken}`,
+            },
+            signal: AbortSignal.timeout(8000),
+          }).catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     const acao = statusRes.headers.get('access-control-allow-origin');
     const corsAllowed = acao === CORS_PROBE_ORIGIN;
     const statusJson = await statusRes.json().catch(() => null);
     const articlesJson = await articlesRes.json().catch(() => null);
+    const verifyJson = verifyRes ? await verifyRes.json().catch(() => null) : null;
+
+    const tokenAccepted =
+      !verifyRes
+        ? null
+        : verifyRes.status === 200
+        ? true
+        : verifyRes.status === 401
+        ? false
+        : null;
 
     return {
       ...target,
@@ -711,6 +742,9 @@ async function probeAllowedTarget(
       corsAllowed,
       clinicianConfigured: typeof statusJson?.configured === 'boolean' ? statusJson.configured : null,
       articlesCount: Array.isArray(articlesJson) ? articlesJson.length : null,
+      tokenAccepted,
+      remoteSecretSource:
+        typeof verifyJson?.sessionSecretSource === 'string' ? verifyJson.sessionSecretSource : null,
     };
   } catch (err: any) {
     return {
@@ -721,6 +755,8 @@ async function probeAllowedTarget(
       corsAllowed: target.role === 'frontend' ? null : false,
       clinicianConfigured: null,
       articlesCount: null,
+      tokenAccepted: null,
+      remoteSecretSource: null,
       error: String(err?.message || 'Unreachable').slice(0, 140),
     };
   }
@@ -729,6 +765,7 @@ async function probeAllowedTarget(
 app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) => {
   try {
     const includeAiProbe = Boolean(req.body?.includeAiProbe);
+    const callerToken = extractBearerToken(req);
 
     const allArticles = getAllArticles();
     const allQuestions = getAllQuestions();
@@ -752,7 +789,9 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
       allowedOrigins: Array.from(allowedOriginsSet),
     };
 
-    const targets = await Promise.all(DIAGNOSTIC_ALLOWED_TARGETS.map(probeAllowedTarget));
+    const targets = await Promise.all(
+      DIAGNOSTIC_ALLOWED_TARGETS.map((t) => probeAllowedTarget(t, callerToken))
+    );
 
     let aiProbe: {
       tested: boolean;
@@ -862,6 +901,17 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
           title: `CORS Cloudflare Pages manquant sur ${target.name}`,
           detail: `L'origine ${CORS_PROBE_ORIGIN} n'est pas renvoyée dans Access-Control-Allow-Origin.`,
           action: `Ajoutez ${CORS_PROBE_ORIGIN} dans ALLOWED_ORIGINS sur ${target.name} et redéployez.`,
+        });
+      }
+
+      if (target.role !== 'frontend' && target.ok && target.tokenAccepted === false) {
+        issues.push({
+          severity: 'warning',
+          code: `SESSION_SECRET_MISMATCH_${target.id.toUpperCase()}`,
+          title: `SESSION_SECRET désaligné sur ${target.name}`,
+          detail: `${target.name} a rejeté (401) le jeton signé par l'instance active (source locale : ${SESSION_SECRET_SOURCE}).`,
+          action:
+            'Supprimez SESSION_SECRET sur Cloud Run pour dériver le même secret depuis CLINICIAN_PASSCODE, ou définissez exactement la même valeur SESSION_SECRET sur Render et Cloud Run.',
         });
       }
     }

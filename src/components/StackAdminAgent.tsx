@@ -34,6 +34,8 @@ interface ProbeResult {
   corsAllowed: boolean | null;
   clinicianConfigured: boolean | null;
   articlesCount: number | null;
+  tokenAccepted?: boolean | null;
+  remoteSecretSource?: string | null;
   error?: string;
 }
 
@@ -263,7 +265,7 @@ export default function StackAdminAgent({
               <div
                 key={target.id}
                 className={`bg-white rounded-2xl border p-4 shadow-sm space-y-2.5 ${
-                  target.ok && target.corsAllowed !== false
+                  target.ok && target.corsAllowed !== false && target.tokenAccepted !== false
                     ? 'border-emerald-200'
                     : 'border-amber-300 bg-amber-50/20'
                 }`}
@@ -324,6 +326,20 @@ export default function StackAdminAgent({
                       <span className="text-slate-400 block text-[10px]">Auth Praticien</span>
                       <span className="font-semibold text-slate-800">
                         {target.clinicianConfigured ? 'Configuré' : 'À définir'}
+                      </span>
+                    </div>
+                  )}
+                  {target.role !== 'frontend' && target.tokenAccepted !== undefined && target.tokenAccepted !== null && (
+                    <div className="col-span-2">
+                      <span className="text-slate-400 block text-[10px]">Synchro Jeton Cross-Serveurs</span>
+                      <span
+                        className={`font-semibold ${
+                          target.tokenAccepted ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {target.tokenAccepted
+                          ? `Compatible (${target.remoteSecretSource === 'env' ? 'env' : 'passcode'})`
+                          : 'Désaligné (401 — SESSION_SECRET différent)'}
                       </span>
                     </div>
                   )}
