@@ -43,7 +43,7 @@ import { articles } from './data/articles';
 import { quizzes } from './data/quizzes';
 import { decisionTrees } from './data/decisionTrees';
 import { supportStructures } from './data/directory';
-import { apiUrl, fetchJsonWithRetry } from './utils/api';
+import { apiFetch, fetchJsonWithRetry } from './utils/api';
 import {
   clearAccessToken,
   googleSignIn,
@@ -461,7 +461,7 @@ export default function App() {
     setAuthSubmitting(true);
     try {
       const endpoint = needsClinicianSetup ? '/api/auth/clinician/setup' : '/api/auth/clinician';
-      const res = await fetch(apiUrl(endpoint), {
+      const res = await apiFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: trimmedPasscode }),
@@ -516,7 +516,7 @@ export default function App() {
 
     if (tokenToRevoke) {
       try {
-        await fetch(apiUrl('/api/auth/clinician/logout'), {
+        await apiFetch('/api/auth/clinician/logout', {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${tokenToRevoke}`,
@@ -537,7 +537,7 @@ export default function App() {
     setExportError('');
     setIsExporting(true);
     try {
-      const res = await fetch(apiUrl('/api/export/qa'), {
+      const res = await apiFetch('/api/export/qa', {
         headers: {
           'Authorization': `Bearer ${clinicianToken}`,
         },
@@ -595,7 +595,7 @@ export default function App() {
         setDriveAccessToken(token);
       }
 
-      const res = await fetch(apiUrl('/api/export/qa'), {
+      const res = await apiFetch('/api/export/qa', {
         headers: {
           'Authorization': `Bearer ${clinicianToken}`,
         },

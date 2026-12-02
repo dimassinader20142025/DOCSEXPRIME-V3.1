@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import { Language } from '../types';
 import { getIdToken } from '../firebase';
-import { apiUrl } from '../utils/api';
+import { apiFetch } from '../utils/api';
 import GoogleSignInButton from './GoogleSignInButton';
 import ConfirmActionModal from './ConfirmActionModal';
 import {
@@ -185,7 +185,7 @@ export default function GoogleDriveWorkspace({
     try {
       const idToken = await getIdToken();
       if (!idToken) return;
-      const res = await fetch(apiUrl('/api/sql/journal'), {
+      const res = await apiFetch('/api/sql/journal', {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       if (!res.ok) {
@@ -700,7 +700,7 @@ export default function GoogleDriveWorkspace({
     try {
       const idToken = await getIdToken();
       if (!idToken) throw new Error('auth_required');
-      const res = await fetch(apiUrl('/api/sql/journal'), {
+      const res = await apiFetch('/api/sql/journal', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -754,7 +754,7 @@ export default function GoogleDriveWorkspace({
       action: async () => {
         const idToken = await getIdToken();
         if (!idToken) throw new Error('auth_required');
-        const res = await fetch(apiUrl(`/api/sql/journal/${entry.id}`), {
+        const res = await apiFetch(`/api/sql/journal/${entry.id}`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${idToken}` },
         });

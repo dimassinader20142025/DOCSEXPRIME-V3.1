@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Send, HelpCircle, CheckCircle, User, Calendar, MessageCircle, AlertCircle } from 'lucide-react';
 import { QAPair, Language, CrisisDetectionResult, DirectoryStructureType } from '../types';
 import { translations } from '../data/translations';
-import { apiUrl, fetchJsonWithRetry } from '../utils/api';
+import { apiFetch, fetchJsonWithRetry } from '../utils/api';
 import { detectCrisisProtocol } from '../utils/crisisProtocol';
 import CrisisBanner from './CrisisBanner';
 
@@ -107,7 +107,7 @@ export default function ForumQA({
     setSubmitSuccess(null);
 
     try {
-      const response = await fetch(apiUrl('/api/questions'), {
+      const response = await apiFetch('/api/questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

@@ -1,15 +1,147 @@
 /**
- * Robust fetch utility with automatic retries, backoff, and JSON validation.
- * Prevents transient "Failed to fetch" or HTML fallback errors during cold-starts or server compilation.
+ * Robust fetch utility with automatic multi-backend failover, retries, backoff, and JSON validation.
+ * Supports primary + backup backend URLs (e.g. Render primary + Cloud Run / Koyeb fallback).
  */
 
-export function apiUrl(path: string): string {
+function parseUrlList(raw: unknown): string[] {
+  if (typeof raw !== 'string') return [];
+  return raw
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim().replace(/\/+$/, ''))
+    .filter((entry) => /^https?:\/\//i.test(entry));
+}
+
+const configuredUrls = Array.from(
+  new Set([
+    ...parseUrlList(import.meta.env.VITE_API_BASE_URL),
+    ...parseUrlList(import.meta.env.VITE_API_FALLBACK_URL),
+    ...parseUrlList(import.meta.env.VITE_API_FALLBACK_URLS),
+  ])
+);
+
+const API_BASE_URLS: string[] = configuredUrls.length > 0 ? configuredUrls : [''];
+
+// Cooldown tracker so a downed primary does not add latency to every subsequent click
+const FAILOVER_COOLDOWN_MS = 60_000;
+const backendCooldownUntil = new Map<number, number>();
+
+export function getApiBaseUrls(): string[] {
+  return [...API_BASE_URLS];
+}
+
+export function apiUrl(path: string, baseOverride?: string): string {
   if (/^https?:\/\//i.test(path)) {
     return path;
   }
-  const base = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const base = (baseOverride !== undefined ? baseOverride : API_BASE_URLS[0] || '').trim().replace(/\/+$/, '');
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
+function getCandidateBackendIndices(): number[] {
+  const now = Date.now();
+  const ready: number[] = [];
+  const coolingDown: number[] = [];
+
+  for (let idx = 0; idx < API_BASE_URLS.length; idx++) {
+    const until = backendCooldownUntil.get(idx) ?? 0;
+    if (until <= now) {
+      ready.push(idx);
+    } else {
+      coolingDown.push(idx);
+    }
+  }
+
+  return [...ready, ...coolingDown];
+}
+
+function isHtmlApiFallback(path: string, response: Response): boolean {
+  const contentType = response.headers.get('content-type') || '';
+  return response.ok && path.includes('/api/') && contentType.includes('text/html');
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit | undefined,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const externalSignal = options?.signal;
+
+  if (externalSignal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/**
+ * Performs a fetch across configured API backends in priority order, automatically
+ * failing over to the backup backend on network/CORS errors, timeouts, 5xx errors,
+ * or HTML SPA fallbacks.
+ */
+export async function apiFetch(
+  path: string,
+  options?: RequestInit,
+  perAttemptTimeoutMs = 20_000
+): Promise<Response> {
+  if (/^https?:\/\//i.test(path) || API_BASE_URLS.length === 1) {
+    return fetch(apiUrl(path), options);
+  }
+
+  const candidates = getCandidateBackendIndices();
+  let lastError: any = null;
+  let lastBadResponse: Response | null = null;
+
+  for (let i = 0; i < candidates.length; i++) {
+    const idx = candidates[i];
+    const targetUrl = apiUrl(path, API_BASE_URLS[idx]);
+    const isLastCandidate = i === candidates.length - 1;
+
+    try {
+      const response = await fetchWithTimeout(targetUrl, options, perAttemptTimeoutMs);
+
+      if (response.status >= 500 || isHtmlApiFallback(path, response)) {
+        backendCooldownUntil.set(idx, Date.now() + FAILOVER_COOLDOWN_MS);
+        lastBadResponse = response;
+        if (!isLastCandidate) {
+          console.warn(`[API Failover] Backend ${API_BASE_URLS[idx]} returned ${response.status}; switching to backup.`);
+          continue;
+        }
+        return response;
+      }
+
+      backendCooldownUntil.delete(idx);
+      return response;
+    } catch (err: any) {
+      // Respect explicit caller cancellation (do not fail over if user/component aborted)
+      if (options?.signal?.aborted) {
+        throw err;
+      }
+      backendCooldownUntil.set(idx, Date.now() + FAILOVER_COOLDOWN_MS);
+      lastError = err;
+      if (!isLastCandidate) {
+        console.warn(`[API Failover] Backend ${API_BASE_URLS[idx]} unreachable; switching to backup.`);
+      }
+    }
+  }
+
+  if (lastBadResponse) {
+    return lastBadResponse;
+  }
+  throw lastError || new Error(`All configured API backends failed for ${path}`);
 }
 
 export async function fetchWithRetry(
@@ -18,39 +150,40 @@ export async function fetchWithRetry(
   retries = 5,
   delay = 800
 ): Promise<Response> {
-  const resolvedUrl = apiUrl(url);
+  const effectiveRetries = API_BASE_URLS.length > 1 ? Math.min(retries, 2) : retries;
   let lastError: any = null;
 
-  for (let i = 0; i < retries; i++) {
+  for (let i = 0; i < effectiveRetries; i++) {
     try {
-      const response = await fetch(resolvedUrl, options);
-      const contentType = response.headers.get('content-type') || '';
+      const response = await apiFetch(url, options);
 
-      // If an API endpoint returns HTML (status 200 SPA fallback during server boot), retry!
-      if (resolvedUrl.includes('/api/') && contentType.includes('text/html')) {
-        lastError = new Error(`Received HTML fallback for API route ${resolvedUrl} (server is booting)`);
+      if (isHtmlApiFallback(url, response)) {
+        lastError = new Error(`Received HTML fallback for API route ${url} (server is booting)`);
       } else if (response.ok) {
         return response;
       } else if (response.status >= 500) {
         lastError = new Error(`Server returned status ${response.status}`);
       } else {
-        // For 4xx errors, return response as-is (client-side error)
         return response;
       }
     } catch (err: any) {
+      if (options?.signal?.aborted) {
+        throw err;
+      }
       lastError = err;
     }
 
-    // Wait before retrying (exponential backoff)
-    const backoffDelay = delay * Math.pow(1.5, i);
-    await new Promise((resolve) => setTimeout(resolve, backoffDelay));
+    if (i < effectiveRetries - 1) {
+      const backoffDelay = delay * Math.pow(1.5, i);
+      await new Promise((resolve) => setTimeout(resolve, backoffDelay));
+    }
   }
 
-  throw lastError || new Error(`Failed to fetch ${resolvedUrl} after ${retries} attempts`);
+  throw lastError || new Error(`Failed to fetch ${url} after ${effectiveRetries} attempts`);
 }
 
 /**
- * Robust JSON fetch utility that guarantees valid parsed JSON and retries if an HTML fallback is returned.
+ * Robust JSON fetch utility that guarantees valid parsed JSON and retries/fails over cleanly.
  */
 export async function fetchJsonWithRetry<T = any>(
   url: string,
@@ -58,15 +191,15 @@ export async function fetchJsonWithRetry<T = any>(
   retries = 5,
   delay = 800
 ): Promise<T> {
-  const resolvedUrl = apiUrl(url);
+  const effectiveRetries = API_BASE_URLS.length > 1 ? Math.min(retries, 2) : retries;
   let lastError: any = null;
 
-  for (let i = 0; i < retries; i++) {
+  for (let i = 0; i < effectiveRetries; i++) {
     try {
-      const response = await fetch(resolvedUrl, {
+      const response = await apiFetch(url, {
         ...options,
         headers: {
-          'Accept': 'application/json',
+          Accept: 'application/json',
           ...(options?.headers || {}),
         },
       });
@@ -75,7 +208,7 @@ export async function fetchJsonWithRetry<T = any>(
 
       if (response.ok) {
         if (contentType.includes('text/html')) {
-          lastError = new Error(`Received HTML instead of JSON for ${resolvedUrl} (server is booting)`);
+          lastError = new Error(`Received HTML instead of JSON for ${url} (server is booting)`);
         } else {
           const text = await response.text();
           const trimmed = text.trim();
@@ -101,7 +234,6 @@ export async function fetchJsonWithRetry<T = any>(
         };
         err.status = response.status;
         err.code = parsed?.code;
-        // Do not retry non-transient server-reported errors
         if (
           parsed?.code === 'MISSING_API_KEY' ||
           parsed?.code === 'INVALID_API_KEY' ||
@@ -125,8 +257,8 @@ export async function fetchJsonWithRetry<T = any>(
         throw err;
       }
     } catch (err: any) {
-      // Immediately propagate 4xx client errors or non-retryable server error codes
       if (
+        options?.signal?.aborted ||
         (err?.status && err.status < 500) ||
         err?.code === 'MISSING_API_KEY' ||
         err?.code === 'INVALID_API_KEY' ||
@@ -137,9 +269,11 @@ export async function fetchJsonWithRetry<T = any>(
       lastError = err;
     }
 
-    const backoffDelay = delay * Math.pow(1.5, i);
-    await new Promise((resolve) => setTimeout(resolve, backoffDelay));
+    if (i < effectiveRetries - 1) {
+      const backoffDelay = delay * Math.pow(1.5, i);
+      await new Promise((resolve) => setTimeout(resolve, backoffDelay));
+    }
   }
 
-  throw lastError || new Error(`Failed to fetch JSON from ${url} after ${retries} attempts`);
+  throw lastError || new Error(`Failed to fetch JSON from ${url} after ${effectiveRetries} attempts`);
 }

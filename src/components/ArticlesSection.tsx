@@ -24,7 +24,7 @@ import {
 import { RubricId, Article, Language } from '../types';
 import { rubrics, articles as staticArticles } from '../data/articles';
 import { translations } from '../data/translations';
-import { apiUrl, fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
+import { apiFetch, fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
 import MarkdownMessage from './MarkdownMessage';
 
 /** Helper transformant n'importe quel lien YouTube en URL d'intégration propre sans cookies tiers */
@@ -224,7 +224,7 @@ export default function ArticlesSection({
       try {
         const controller = new AbortController();
         const timeoutId = window.setTimeout(() => controller.abort(), 12000);
-        const response = await fetch(apiUrl('/api/articles/tts'), {
+        const response = await apiFetch('/api/articles/tts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

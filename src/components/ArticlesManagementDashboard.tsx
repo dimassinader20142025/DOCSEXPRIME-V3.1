@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { BookOpen, Plus, Trash2, Globe, FileText, CheckCircle, Video, Eye, ShieldAlert, Sparkles } from 'lucide-react';
 import { Article, Language, RubricId } from '../types';
 import { rubrics } from '../data/articles';
-import { apiUrl, fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
+import { apiFetch, fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
 
 interface ArticlesManagementDashboardProps {
   language: Language;
@@ -102,7 +102,7 @@ export default function ArticlesManagementDashboard({
     };
 
     try {
-      const response = await fetch(apiUrl('/api/articles'), {
+      const response = await apiFetch('/api/articles', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -151,7 +151,7 @@ export default function ArticlesManagementDashboard({
     setDeletingId(id);
 
     try {
-      const response = await fetch(apiUrl(`/api/articles/${id}`), {
+      const response = await apiFetch(`/api/articles/${id}`, {
         method: 'DELETE',
         headers: {
           'Authorization': `Bearer ${clinicianToken}`,
