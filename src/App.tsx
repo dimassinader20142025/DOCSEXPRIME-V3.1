@@ -129,6 +129,7 @@ export default function App() {
   const [savingQaToDrive, setSavingQaToDrive] = useState(false);
   const [qaDriveMessage, setQaDriveMessage] = useState('');
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [legalModal, setLegalModal] = useState<'legal' | 'privacy' | null>(null);
 
   // Listen for Google Maps Platform quota exceeded events at top level
   useEffect(() => {
@@ -705,7 +706,11 @@ export default function App() {
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 hidden sm:block">
-                Master Sexologie Clinique
+                {language === 'ar'
+                  ? 'مبادرة تعليمية مستقلة في علم الجنس'
+                  : language === 'en'
+                  ? 'Independent Educational Project'
+                  : 'Initiative Éducative Indépendante'}
               </p>
             </div>
           </div>
@@ -1096,7 +1101,11 @@ export default function App() {
               
               <div className="relative max-w-2xl space-y-4">
                 <span className="text-[11px] font-bold uppercase tracking-widest bg-indigo-50 text-indigo-700 px-3.5 py-1 rounded-full border border-indigo-100">
-                  Projet Master Sexologie Clinique 🎓
+                  {language === 'ar'
+                    ? 'مبادرة تعليمية مستقلة • علم الجنس العيادي 🎓'
+                    : language === 'en'
+                    ? 'Independent Educational Initiative • Clinical Sexology 🎓'
+                    : 'Initiative Éducative Indépendante • Sexologie Clinique 🎓'}
                 </span>
                 <h1 className="text-3xl md:text-5xl font-display font-black tracking-tight text-slate-900 leading-tight">
                   {t.title}
@@ -1603,6 +1612,136 @@ export default function App() {
         </nav>
       )}
 
+      {/* Legal Notices & INPDP Privacy Policy Modal */}
+      {legalModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setLegalModal(null)}
+        >
+          <div
+            className="bg-white rounded-3xl border border-slate-200 max-w-xl w-full p-6 md:p-8 shadow-2xl space-y-4 max-h-[85vh] overflow-y-auto"
+            dir={language === 'ar' ? 'rtl' : 'ltr'}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-900">
+                  {legalModal === 'legal'
+                    ? language === 'ar'
+                      ? 'الإشعارات القانونية والشفافية'
+                      : language === 'en'
+                      ? 'Legal Notices & Transparency'
+                      : 'Mentions légales & Transparence'
+                    : language === 'ar'
+                    ? 'سياسة الخصوصية وحماية المعطيات (القانون 63-2004)'
+                    : language === 'en'
+                    ? 'Privacy Policy & Data Protection (Tunisian Law 2004-63 / INPDP)'
+                    : 'Confidentialité & Protection des Données (Loi 2004-63 / INPDP)'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">DocSexprime Tunisie v4.0</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLegalModal(null)}
+                className="p-2 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                aria-label="Close"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {legalModal === 'legal' ? (
+              <div className="space-y-3 text-xs md:text-sm text-slate-600 leading-relaxed">
+                <p>
+                  {language === 'ar'
+                    ? 'DocSexprime Tunisie هي مبادرة تعليمية وأكاديمية مستقلة (مشروع بحثي في علم الجنس العيادي) تهدف إلى التثقيف الصحي والوقاية في تونس.'
+                    : language === 'en'
+                    ? 'DocSexprime Tunisie is an independent academic and educational initiative (clinical sexology research project) focused on public sexual health literacy in Tunisia.'
+                    : 'DocSexprime Tunisie est une initiative éducative et académique indépendante (travail de Master en Sexologie Clinique) dédiée à la vulgarisation scientifique en santé sexuelle et reproductive.'}
+                </p>
+                <p className="bg-amber-50 border border-amber-200/80 text-amber-900 p-3 rounded-xl">
+                  {language === 'ar'
+                    ? 'هذا الموقع ليس منصة رسمية للديوان الوطني للأسرة والعمران البشري (ONFP) أو وزارة الصحة أو أي مؤسسة جامعية، ولا يعوض بأي حال استشارة طبية مباشرة.'
+                    : language === 'en'
+                    ? 'This platform is NOT an official website of ONFP, the Ministry of Health, or any university, and never replaces a direct medical consultation.'
+                    : "Ce site n'est pas un portail officiel de l'ONFP, du Ministère de la Santé ni d'une université. Les informations proposées ont une visée strictement éducative et ne remplacent jamais une consultation médicale."}
+                </p>
+                <p>
+                  {language === 'ar'
+                    ? 'الخدمة مجانية بالكامل (100%): لا يطلب الموقع أي مقابل مالي أو بطاقة بنكية أو بطاقة تعريف أو تسجيل إجباري.'
+                    : language === 'en'
+                    ? '100% free educational service: no payments, bank cards, national IDs, or mandatory registration are ever requested.'
+                    : 'Service 100 % gratuit : la plateforme ne demande jamais de paiement, de coordonnées bancaires, ni de pièce d’identité.'}
+                </p>
+                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                  <p className="font-bold text-slate-800">
+                    {language === 'ar'
+                      ? 'المصادر الرسمية التونسية الموصى بها:'
+                      : language === 'en'
+                      ? 'Verified Official Tunisian Resources:'
+                      : 'Sources officielles publiques en Tunisie :'}
+                  </p>
+                  <ul className="space-y-1 text-indigo-600 font-medium">
+                    <li>
+                      <a
+                        href="https://www.onfp.nat.tn"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 hover:underline"
+                      >
+                        ONFP — www.onfp.nat.tn <ExternalLink size={12} />
+                      </a>
+                    </li>
+                    <li>
+                      <a href="tel:1899" className="inline-flex items-center gap-1 hover:underline">
+                        {language === 'ar'
+                          ? 'الرقم الأخضر الوطني المجاني 24/24 : 1899'
+                          : language === 'en'
+                          ? 'Free National Helpline 24/7: 1899'
+                          : 'Numéro Vert National Gratuit 24h/24 : 1899'}
+                      </a>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3 text-xs md:text-sm text-slate-600 leading-relaxed">
+                <p>
+                  {language === 'ar'
+                    ? 'احتراماً لمبادئ القانون الأساسي عدد 63 لسنة 2004 المتعلق بحماية المعطيات الشخصية (INPDP)، تم تصميم المنصة دون جمع أي معطيات اسمية.'
+                    : language === 'en'
+                    ? 'Aligned with Tunisian Organic Law No. 2004-63 on Personal Data Protection (INPDP), this platform is designed to avoid collecting identifying personal data.'
+                    : 'Dans le respect des principes de la Loi organique tunisienne n° 2004-63 relative à la protection des données à caractère personnel (INPDP), la plateforme fonctionne sans collecte d’identité nominative.'}
+                </p>
+                <ul className="list-disc pl-5 space-y-1.5">
+                  <li>
+                    {language === 'ar'
+                      ? 'المساعد الذكي "أمل" والمنتدى المجهول: لا يتطلبان اسماً أو بريداً إلكترونياً أو رقم هاتف. يُرجى عدم إدخال أسماء حقيقية أو معطيات تعريف شخصية في أسئلتكم.'
+                      : language === 'en'
+                      ? 'Amel AI & Anonymous Forum: No name, email, or phone number is required. Please do not enter real names or personal identifiers in your messages.'
+                      : 'Amel IA & Forum anonyme : Aucun nom, prénom, e-mail ou numéro de téléphone n’est demandé. Merci de ne saisir aucune donnée permettant de vous identifier.'}
+                  </li>
+                  <li>
+                    {language === 'ar'
+                      ? 'وحدة Google Drive والدفتر الشخصي: اختيارية تماماً ولا تُفعّل إلا إذا اخترتم الربط طوعاً بحسابكم الخاص، مع إمكانية حذف بياناتكم في أي وقت.'
+                      : language === 'en'
+                      ? 'Drive & Journal Workspace: Strictly optional and activated only if you voluntarily sign in with your own Google account; you can delete your entries at any time.'
+                      : 'Espace Drive & Journal : Entièrement facultatif, activé uniquement sur connexion volontaire à votre compte Google ; vos entrées restent supprimables à tout moment.'}
+                  </li>
+                  <li>
+                    {language === 'ar'
+                      ? 'الأمان: جميع الاتصالات مشفرة عبر HTTPS، ولا يوزع الموقع أي ملفات تنفيذية.'
+                      : language === 'en'
+                      ? 'Security: All traffic uses HTTPS encryption, and no executable files are distributed.'
+                      : 'Sécurité : Communications chiffrées en HTTPS, aucun logiciel ou fichier exécutable n’est distribué.'}
+                  </li>
+                </ul>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Footer */}
       <footer className="bg-white border-t border-slate-200 mt-12 py-8 px-4 text-xs text-slate-500">
         <div className="max-w-7xl mx-auto space-y-6">
@@ -1611,14 +1750,52 @@ export default function App() {
               <p className="font-bold text-slate-800 text-sm">DocSexprime Tunisie v4.0</p>
               <p className="mt-1">{t.headerDesc}</p>
             </div>
-            <div className="flex gap-4">
-              <span className="text-indigo-600 font-semibold">ADLI & ONFP Partner 🇹🇳</span>
-              <span>Master Sexologie Clinique — 2026</span>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <span className="text-indigo-700 font-semibold">
+                {language === 'ar'
+                  ? 'مبادرة تعليمية مستقلة ومجانية 🇹🇳'
+                  : language === 'en'
+                  ? 'Independent Free Educational Initiative 🇹🇳'
+                  : 'Initiative éducative indépendante & gratuite 🇹🇳'}
+              </span>
+              <a
+                href="https://www.onfp.nat.tn"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-slate-600 hover:text-indigo-600 underline-offset-2 hover:underline"
+              >
+                ONFP (onfp.nat.tn) <ExternalLink size={11} />
+              </a>
+              <button
+                type="button"
+                onClick={() => setLegalModal('legal')}
+                className="text-slate-600 hover:text-indigo-600 font-medium underline-offset-2 hover:underline cursor-pointer"
+              >
+                {language === 'ar' ? 'إشعارات قانونية' : language === 'en' ? 'Legal Notices' : 'Mentions légales'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLegalModal('privacy')}
+                className="text-slate-600 hover:text-indigo-600 font-medium underline-offset-2 hover:underline cursor-pointer"
+              >
+                {language === 'ar'
+                  ? 'الخصوصية (INPDP)'
+                  : language === 'en'
+                  ? 'Privacy (Law 2004-63)'
+                  : 'Confidentialité (Loi 2004-63 / INPDP)'}
+              </button>
             </div>
           </div>
-          <p className="text-[11px] leading-relaxed italic bg-slate-50 p-4 rounded-xl border border-slate-200/60 text-slate-600">
-            {t.legalDisclaimer}
-          </p>
+          <div className="text-[11px] leading-relaxed bg-slate-50 p-4 rounded-xl border border-slate-200/60 text-slate-600 space-y-1.5">
+            <p className="italic">{t.legalDisclaimer}</p>
+            <p className="font-medium text-slate-700">
+              {language === 'ar'
+                ? 'منصة تعليمية غير رسمية وغير تجارية: لا تطلب أبداً أي دفع مالي أو بطاقة هوية أو معطيات شخصية. للاستشارة الرسمية أو الطوارئ: onfp.nat.tn أو 1899.'
+                : language === 'en'
+                ? 'Independent non-commercial educational platform: never requests payments, IDs, or identifying personal data. Official Tunisian resources: onfp.nat.tn or 1899.'
+                : 'Plateforme éducative indépendante et non commerciale : aucun paiement, aucune pièce d’identité ni inscription nominative ne sont demandés. Canaux officiels : www.onfp.nat.tn et 1899.'}
+            </p>
+          </div>
         </div>
       </footer>
     </div>

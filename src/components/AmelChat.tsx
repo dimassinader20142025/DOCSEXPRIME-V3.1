@@ -414,10 +414,10 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
         <Sparkles size={14} className="text-indigo-600 shrink-0" />
         <span>
           {language === 'fr' 
-            ? "Anonymat garanti. Réponses fondées sur la sexologie clinique et adaptées à notre culture."
+            ? "Anonymat garanti (100 % gratuit, éducatif) : ne saisissez aucun nom, téléphone ou donnée d'identité."
             : language === 'ar'
-            ? "سرية تامة ومضمونة. إجابات علمية مستندة لعلم الجنس العيادي ومتوافقة مع مجتمعنا."
-            : "Guaranteed anonymity. Scientifically grounded answers adapted to our Tunisian cultural context."}
+            ? "سرية تامة ومجانية (تعليمي): يُرجى عدم كتابة اسمك الحقيقي أو رقم هاتفك أو أي معطيات شخصية."
+            : "Anonymous & 100% free educational guidance: do not enter real names, phone numbers, or personal IDs."}
         </span>
       </div>
 
