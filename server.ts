@@ -50,6 +50,7 @@ app.use(express.json());
 
 // CORS allowlist for external static frontends (e.g. InfinityFree custom domain)
 const DEFAULT_ALLOWED_ORIGINS = [
+  'https://docsexprime-v3-1.pages.dev',
   'https://docsexprime-tunisie.site',
   'https://www.docsexprime-tunisie.site',
   'http://docsexprime-tunisie.site',

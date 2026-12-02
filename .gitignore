@@ -10,3 +10,5 @@ coverage/
 .gmp_cache/
 .env*
 !.env.example
+public/assets/aistudio/
+

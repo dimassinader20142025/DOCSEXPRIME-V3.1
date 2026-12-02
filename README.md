@@ -55,15 +55,24 @@ L'application démarre sur : **`http://localhost:3000`**
 npm run lint
 ```
 
-### 5. Compiler pour la production
+### 5. Compiler pour la production (Full-Stack Render / Cloud Run)
 ```bash
 npm run build
 npm start
 ```
 
+### 6. Déploiement Frontend Statique (Cloudflare Pages)
+- **Build command** : `npm run build:static`
+- **Build output directory** : `dist`
+- **Variables d'environnement Cloudflare Pages** :
+  - `VITE_API_BASE_URL` : URL du backend principal Render (ex. `https://docsexprime-v3-1.onrender.com`)
+  - `VITE_API_FALLBACK_URL` : URL du backend de secours Cloud Run
+- N'oubliez pas d'ajouter l'URL `https://<votre-projet>.pages.dev` dans la variable `ALLOWED_ORIGINS` sur Render.
+
 ---
 
-## 📞 Ressources & Partenaires
+## 📞 Ressources Publiques & Transparence
 
+- **Statut du projet** : Initiative éducative indépendante et gratuite (sans affiliation gouvernementale ni commerciale).
 - **Numéro d'urgence national Tunisie** : `1899` (Numéro vert gratuit 24/7 — écoute et protection contre les violences)
-- **Partenaires de santé publique** : ONFP (Office National de la Famille et de la Population) & ADLI.
+- **Références publiques citées** : [ONFP (Office National de la Famille et de la Population)](https://www.onfp.nat.tn), OMS et Loi Organique n° 58-2017.
