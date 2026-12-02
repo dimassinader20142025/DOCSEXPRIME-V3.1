@@ -145,6 +145,58 @@ export default function ArticlesSection({
     setAudioCurrentTime(0);
   }, [openedArticleId]);
 
+  const startBrowserSpeech = (textToSpeak: string): boolean => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) {
+      setTtsError(
+        language === 'fr'
+          ? 'Votre navigateur ne supporte pas la synthèse vocale.'
+          : language === 'ar'
+          ? 'متصفحك لا يدعم توليد الصوت.'
+          : 'Your browser does not support speech synthesis.'
+      );
+      return false;
+    }
+
+    if (isPausedTts) {
+      window.speechSynthesis.resume();
+      setIsPausedTts(false);
+      setIsPlayingTts(true);
+      return true;
+    }
+
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(textToSpeak);
+
+    if (selectedBrowserVoice) {
+      const voiceObj = browserVoices.find((v) => v.name === selectedBrowserVoice);
+      if (voiceObj) utterance.voice = voiceObj;
+    } else {
+      const targetPrefix = language === 'ar' ? 'ar' : language === 'en' ? 'en' : 'fr';
+      const fallbackVoice = window.speechSynthesis
+        .getVoices()
+        .find((v) => v.lang.toLowerCase().startsWith(targetPrefix));
+      if (fallbackVoice) utterance.voice = fallbackVoice;
+    }
+
+    utterance.lang = language === 'ar' ? 'ar-TN' : language === 'en' ? 'en-US' : 'fr-FR';
+    utterance.rate = ttsSpeed;
+
+    utterance.onend = () => {
+      setIsPlayingTts(false);
+      setIsPausedTts(false);
+    };
+
+    utterance.onerror = () => {
+      setIsPlayingTts(false);
+      setIsPausedTts(false);
+    };
+
+    setIsPlayingTts(true);
+    setIsPausedTts(false);
+    window.speechSynthesis.speak(utterance);
+    return true;
+  };
+
   const playTts = async () => {
     const openedArticle = articles.find((a) => a.id === openedArticleId);
     if (!openedArticle) return;
@@ -153,65 +205,35 @@ export default function ArticlesSection({
     const textToSpeak = `${openedArticle.title[language]}. ${openedArticle.summary[language]}. ${openedArticle.content[language]}`;
 
     if (ttsMode === 'browser') {
-      // Browser Speech Synthesis
-      if (typeof window === 'undefined' || !window.speechSynthesis) {
-        setTtsError(language === 'fr'
-          ? "Votre navigateur ne supporte pas la synthèse vocale."
-          : "متصفحك لا يدعم توليد الصوت.");
-        return;
-      }
-
-      if (isPausedTts) {
-        window.speechSynthesis.resume();
-        setIsPausedTts(false);
-        setIsPlayingTts(true);
-        return;
-      }
-
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(textToSpeak);
-
-      if (selectedBrowserVoice) {
-        const voiceObj = browserVoices.find(v => v.name === selectedBrowserVoice);
-        if (voiceObj) utterance.voice = voiceObj;
-      }
-
-      utterance.lang = language === 'ar' ? 'ar-TN' : language === 'en' ? 'en-US' : 'fr-FR';
-      utterance.rate = ttsSpeed;
-
-      utterance.onend = () => {
-        setIsPlayingTts(false);
-        setIsPausedTts(false);
-      };
-
-      utterance.onerror = () => {
-        setIsPlayingTts(false);
-        setIsPausedTts(false);
-      };
-
-      setIsPlayingTts(true);
-      setIsPausedTts(false);
-      window.speechSynthesis.speak(utterance);
-
+      startBrowserSpeech(textToSpeak);
     } else {
       // Amel AI Voice (Gemini backend)
       if (audioElement) {
-        audioElement.play();
-        setIsPlayingTts(true);
-        setIsPausedTts(false);
+        try {
+          await audioElement.play();
+          setIsPlayingTts(true);
+          setIsPausedTts(false);
+        } catch {
+          setTtsMode('browser');
+          startBrowserSpeech(textToSpeak);
+        }
         return;
       }
 
       setTtsLoading(true);
       try {
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 12000);
         const response = await fetch(apiUrl('/api/articles/tts'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             text: textToSpeak,
             language
-          })
+          }),
+          signal: controller.signal,
         });
+        window.clearTimeout(timeoutId);
 
         if (!response.ok) {
           throw new Error('TTS service failed');
@@ -240,22 +262,29 @@ export default function ArticlesSection({
         });
 
         audio.addEventListener('error', () => {
-          setTtsError(language === 'fr' ? 'Erreur lors de la lecture audio.' : 'فشل تشغيل الملف الصوتي.');
-          setIsPlayingTts(false);
-          setIsPausedTts(false);
+          setAudioElement(null);
+          setTtsMode('browser');
+          startBrowserSpeech(textToSpeak);
         });
 
         setAudioElement(audio);
-        audio.play();
+        await audio.play();
         setIsPlayingTts(true);
         setIsPausedTts(false);
       } catch (err) {
-        console.error(err);
-        // Automatically fallback to browser mode on API failure
-        setTtsError(language === 'fr'
-          ? "L'assistant vocal intelligent est indisponible. Basculement sur la voix système..."
-          : "الخدمة الصوتية الذكية غير متاحة حالياً. تم الانتقال إلى الصوت المحلي للنظام...");
+        console.warn('Article AI TTS unavailable, switching to browser speech:', err);
+        setAudioElement(null);
         setTtsMode('browser');
+        const started = startBrowserSpeech(textToSpeak);
+        if (started) {
+          setTtsError(
+            language === 'fr'
+              ? 'Voix IA indisponible — lecture avec la voix système.'
+              : language === 'ar'
+              ? 'الصوت الذكي غير متاح — يتم التشغيل بالصوت المحلي.'
+              : 'AI voice unavailable — playing with system voice.'
+          );
+        }
       } finally {
         setTtsLoading(false);
       }
