@@ -114,7 +114,10 @@ export async function apiFetch(
       const response = await fetchWithTimeout(targetUrl, options, perAttemptTimeoutMs);
 
       if (response.status >= 500 || isHtmlApiFallback(path, response)) {
-        backendCooldownUntil.set(idx, Date.now() + FAILOVER_COOLDOWN_MS);
+        // Do not put a backend in global 60s cooldown on 503 transient AI overload
+        if (response.status !== 503) {
+          backendCooldownUntil.set(idx, Date.now() + FAILOVER_COOLDOWN_MS);
+        }
         lastBadResponse = response;
         if (!isLastCandidate) {
           console.warn(`[API Failover] Backend ${API_BASE_URLS[idx]} returned ${response.status}; switching to backup.`);
@@ -189,20 +192,25 @@ export async function fetchJsonWithRetry<T = any>(
   url: string,
   options?: RequestInit,
   retries = 5,
-  delay = 800
+  delay = 800,
+  perAttemptTimeoutMs = 20_000
 ): Promise<T> {
   const effectiveRetries = API_BASE_URLS.length > 1 ? Math.min(retries, 2) : retries;
   let lastError: any = null;
 
   for (let i = 0; i < effectiveRetries; i++) {
     try {
-      const response = await apiFetch(url, {
-        ...options,
-        headers: {
-          Accept: 'application/json',
-          ...(options?.headers || {}),
+      const response = await apiFetch(
+        url,
+        {
+          ...options,
+          headers: {
+            Accept: 'application/json',
+            ...(options?.headers || {}),
+          },
         },
-      });
+        perAttemptTimeoutMs
+      );
 
       const contentType = response.headers.get('content-type') || '';
 
@@ -237,7 +245,7 @@ export async function fetchJsonWithRetry<T = any>(
         if (
           parsed?.code === 'MISSING_API_KEY' ||
           parsed?.code === 'INVALID_API_KEY' ||
-          parsed?.code === 'UPSTREAM_ERROR'
+          (parsed?.code === 'UPSTREAM_ERROR' && i >= 1)
         ) {
           throw err;
         }
@@ -262,7 +270,7 @@ export async function fetchJsonWithRetry<T = any>(
         (err?.status && err.status < 500) ||
         err?.code === 'MISSING_API_KEY' ||
         err?.code === 'INVALID_API_KEY' ||
-        err?.code === 'UPSTREAM_ERROR'
+        (err?.code === 'UPSTREAM_ERROR' && i >= 1)
       ) {
         throw err;
       }

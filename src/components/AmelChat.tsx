@@ -119,8 +119,9 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
             history: historyPayload
           })
         },
-        3,
-        600
+        2,
+        900,
+        35_000
       );
 
       const resolvedCrisis = data?.crisisProtocol?.triggered
@@ -452,8 +453,27 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
                       )}
                     </div>
                   </div>
-                  <div className={`mt-2 flex items-center ${isAssistant && !isError ? 'justify-between gap-3 pt-1.5 border-t border-slate-100' : 'justify-end'}`}>
-                    {isAssistant && !isError && (
+                  <div className={`mt-2 flex items-center ${isAssistant ? 'justify-between gap-3 pt-1.5 border-t border-slate-100' : 'justify-end'}`}>
+                    {isAssistant && isError ? (
+                      <button
+                        type="button"
+                        disabled={isLoading}
+                        onClick={() => {
+                          const idx = messages.findIndex((m) => m.id === message.id);
+                          const prevUserMsg = idx > 0
+                            ? [...messages.slice(0, idx)].reverse().find((m) => m.sender === 'user')
+                            : undefined;
+                          if (prevUserMsg?.text) {
+                            setMessages((prev) => prev.filter((m) => m.id !== message.id));
+                            void sendMessage(prevUserMsg.text);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw size={12} />
+                        <span>{language === 'fr' ? 'Réessayer' : language === 'ar' ? 'إعادة المحاولة' : 'Retry'}</span>
+                      </button>
+                    ) : isAssistant && !isError ? (
                       <button
                         type="button"
                         onClick={() => void playMessageAudio(message.id, message.text)}
@@ -495,7 +515,7 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
                           </>
                         )}
                       </button>
-                    )}
+                    ) : null}
                     <span
                       className={`text-[10px] ${
                         isError ? 'text-rose-400' : isAssistant ? 'text-slate-400' : 'text-indigo-200'

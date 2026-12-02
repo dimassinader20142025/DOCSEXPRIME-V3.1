@@ -31,13 +31,13 @@ dotenv.config();
 
 // Initialize the Google GenAI SDK securely on the server
 // Note: User-Agent headers are set as instructed for AI Studio build telemetry
-function getGenAI() {
+function getGenAI(timeoutMs = 35000) {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 35000,
+      timeout: timeoutMs,
       headers: {
         'User-Agent': 'aistudio-build',
       }
@@ -754,7 +754,7 @@ app.post('/api/amel-advisor', async (req, res) => {
   const crisis = detectCrisisProtocol(prompt);
   const lang: 'fr' | 'ar' | 'en' = language === 'ar' ? 'ar' : language === 'en' ? 'en' : 'fr';
 
-  const ai = getGenAI();
+  const ai = getGenAI(15000);
   if (!ai) {
     if (crisis.triggered && crisis.category) {
       return res.json({
@@ -821,8 +821,8 @@ Tunisia-specific public health & legal context (cite only when relevant to the u
     let reply = '';
     let lastError: any = null;
     const modelAttempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; backoffMs: number }> = [
-      { model: 'gemini-3.1-flash-lite', backoffMs: 700 },
-      { model: 'gemini-3.1-flash-lite', backoffMs: 400 },
+      { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 500 },
+      { model: 'gemini-3.1-flash-lite', backoffMs: 600 },
       { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 0 },
     ];
 
@@ -850,8 +850,8 @@ Tunisia-specific public health & legal context (cite only when relevant to the u
       } catch (err: any) {
         lastError = err;
         const mapped = isNonRetryableGeminiError(err);
-        // Stop immediately on invalid API key or invalid request arguments
-        if (mapped && mapped.code !== 'RATE_LIMIT') {
+        // Stop immediately only on invalid API key (still try alternate model on BAD_REQUEST/404)
+        if (mapped?.code === 'INVALID_API_KEY') {
           break;
         }
         if (i === modelAttempts.length - 1) {
@@ -896,7 +896,7 @@ Tunisia-specific public health & legal context (cite only when relevant to the u
         });
       }
       if (errStatus === 503 || errStatus === 504 || errMsg.includes('UNAVAILABLE') || errMsg.includes('DEADLINE_EXCEEDED')) {
-        return res.status(500).json({
+        return res.status(503).json({
           error: getLocalizedAdvisorError(language, 'overloaded'),
           code: 'UPSTREAM_ERROR',
         });
