@@ -58,6 +58,7 @@ interface DiagnosticsReport {
     geminiConfigured: boolean;
     clinicianPasscodeEnvConfigured: boolean;
     sessionSecretConfigured: boolean;
+    sessionSecretSource?: 'env' | 'derived_from_passcode' | 'ephemeral';
     mapsKeyConfigured: boolean;
     allowedOrigins: string[];
   };
@@ -378,8 +379,20 @@ export default function StackAdminAgent({
                 </div>
                 <div className="flex justify-between">
                   <span className="text-slate-400">SESSION_SECRET</span>
-                  <span className={report.runtime.sessionSecretConfigured ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
-                    {report.runtime.sessionSecretConfigured ? 'Partagé' : 'Aléatoire local'}
+                  <span
+                    className={
+                      report.runtime.sessionSecretSource === 'ephemeral' || !report.runtime.sessionSecretConfigured
+                        ? 'text-amber-700 font-semibold'
+                        : 'text-emerald-700 font-semibold'
+                    }
+                  >
+                    {report.runtime.sessionSecretSource === 'env'
+                      ? 'Partagé (env)'
+                      : report.runtime.sessionSecretSource === 'derived_from_passcode'
+                      ? 'Dérivé du passcode'
+                      : report.runtime.sessionSecretConfigured
+                      ? 'Partagé'
+                      : 'Aléatoire local'}
                   </span>
                 </div>
                 {report.aiProbe.tested && (

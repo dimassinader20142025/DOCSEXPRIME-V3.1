@@ -104,7 +104,20 @@ function getPort(): number {
 const PORT = getPort();
 
 // ─── Sécurité & Sessions Praticien ────────────────────────────────────────────
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || randomBytes(32).toString('hex');
+const envSessionSecret = process.env.SESSION_SECRET?.trim();
+const envPasscodeForSecret = process.env.CLINICIAN_PASSCODE?.trim();
+const SESSION_SECRET_SOURCE: 'env' | 'derived_from_passcode' | 'ephemeral' = envSessionSecret
+  ? 'env'
+  : envPasscodeForSecret
+  ? 'derived_from_passcode'
+  : 'ephemeral';
+const SESSION_SECRET = envSessionSecret
+  ? envSessionSecret
+  : envPasscodeForSecret
+  ? createHmac('sha256', envPasscodeForSecret)
+      .update('docsexprime-clinician-session-v1')
+      .digest('hex')
+  : randomBytes(32).toString('hex');
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 heures
 const revokedTokens = new Map<string, number>();
 
@@ -731,7 +744,8 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
       ttsCacheEntries: ttsAudioCache.size,
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
       clinicianPasscodeEnvConfigured: Boolean(process.env.CLINICIAN_PASSCODE?.trim()),
-      sessionSecretConfigured: Boolean(process.env.SESSION_SECRET?.trim()),
+      sessionSecretConfigured: SESSION_SECRET_SOURCE !== 'ephemeral',
+      sessionSecretSource: SESSION_SECRET_SOURCE,
       mapsKeyConfigured: Boolean(
         process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim()
       ),
@@ -818,14 +832,14 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
       });
     }
 
-    if (!runtime.sessionSecretConfigured) {
+    if (SESSION_SECRET_SOURCE === 'ephemeral') {
       issues.push({
         severity: 'warning',
         code: 'EPHEMERAL_SESSION_SECRET',
         title: 'SESSION_SECRET non partagé entre instances',
         detail:
           'Un secret temporaire en mémoire est utilisé : en cas de basculement Render ↔ Cloud Run, les praticiens devront se reconnecter.',
-        action: 'Définissez la même valeur aléatoire SESSION_SECRET sur Render et sur Cloud Run.',
+        action: 'Définissez la même valeur aléatoire SESSION_SECRET (ou CLINICIAN_PASSCODE) sur Render et sur Cloud Run.',
       });
     }
 

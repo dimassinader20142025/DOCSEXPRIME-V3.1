@@ -6,6 +6,9 @@ coverage/
 .DS_Store
 *.log
 *.sqlite*
+data/*.db*
+*.db-wal
+*.db-shm
 .snapshots/
 .gmp_cache/
 .env*

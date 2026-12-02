@@ -98,9 +98,15 @@ export async function apiFetch(
   perAttemptTimeoutMs = 20_000
 ): Promise<Response> {
   if (/^https?:\/\//i.test(path) || API_BASE_URLS.length === 1) {
-    return fetch(apiUrl(path), options);
+    return fetchWithTimeout(apiUrl(path), options, perAttemptTimeoutMs);
   }
 
+  // Instance-scoped admin diagnostics should target the primary backend only
+  if (path.startsWith('/api/admin/')) {
+    return fetchWithTimeout(apiUrl(path, API_BASE_URLS[0]), options, perAttemptTimeoutMs);
+  }
+
+  const hasAuthHeader = new Headers(options?.headers).has('authorization');
   const candidates = getCandidateBackendIndices();
   let lastError: any = null;
   let lastBadResponse: Response | null = null;
@@ -112,6 +118,12 @@ export async function apiFetch(
 
     try {
       const response = await fetchWithTimeout(targetUrl, options, perAttemptTimeoutMs);
+
+      // Never let a backup backend's 401/403 log out a valid session when primary failed
+      if (hasAuthHeader && i > 0 && (response.status === 401 || response.status === 403)) {
+        if (lastBadResponse) return lastBadResponse;
+        if (lastError) throw lastError;
+      }
 
       if (response.status >= 500 || response.status === 429 || isHtmlApiFallback(path, response)) {
         // Do not put a backend in global 60s cooldown on 429/503 transient AI quota or overload
