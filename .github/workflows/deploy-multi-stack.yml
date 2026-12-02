@@ -1,0 +1,189 @@
+name: Verify & Sync Multi-Server Deployments
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-stack:
+    name: Verify TypeScript & Production Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Full-stack production build
+        run: npm run build
+        env:
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          VITE_API_FALLBACK_URL: ${{ secrets.VITE_API_FALLBACK_URL }}
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+
+  deploy-cloudflare-pages:
+    name: Deploy Frontend to Cloudflare Pages
+    needs: verify-stack
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check Cloudflare secrets
+        id: cf_check
+        shell: bash
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID absents — Cloudflare Pages conserve son intégration Git native."
+          fi
+
+      - name: Checkout repository
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build static frontend
+        if: steps.cf_check.outputs.enabled == 'true'
+        run: |
+          npm install --no-audit --no-fund
+          npm run build:static
+        env:
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          VITE_API_FALLBACK_URL: ${{ secrets.VITE_API_FALLBACK_URL }}
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+
+      - name: Publish dist/ to Cloudflare Pages
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist --project-name=${{ vars.CLOUDFLARE_PROJECT_NAME || 'docsexprime-v3-1' }} --branch=main
+
+  trigger-render-deploy:
+    name: Trigger Render Primary Backend
+    needs: verify-stack
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Trigger Render Deploy Hook
+        shell: bash
+        env:
+          RENDER_HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_HOOK" ]; then
+            echo "::notice::RENDER_DEPLOY_HOOK_URL absent — Render déploie via son auto-deploy GitHub."
+            exit 0
+          fi
+          case "$RENDER_HOOK" in
+            https://api.render.com/deploy/*)
+              curl -fsS -X POST "$RENDER_HOOK" >/dev/null
+              echo "Déploiement Render déclenché avec succès."
+              ;;
+            *)
+              echo "::error::RENDER_DEPLOY_HOOK_URL invalide (doit commencer par https://api.render.com/deploy/)."
+              exit 1
+              ;;
+          esac
+
+  deploy-cloud-run:
+    name: Deploy Cloud Run Backup Backend
+    needs: verify-stack
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check Google Cloud secrets
+        id: gcp_check
+        shell: bash
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          if [ -n "$GCP_SA_KEY" ] && [ -n "$GCP_PROJECT_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GCP_SA_KEY / GCP_PROJECT_ID absents — déploiement Cloud Run ignoré sur ce workflow."
+          fi
+
+      - name: Checkout repository
+        if: steps.gcp_check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        if: steps.gcp_check.outputs.enabled == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Deploy source to Cloud Run
+        if: steps.gcp_check.outputs.enabled == 'true'
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ vars.CLOUD_RUN_SERVICE || 'docsexprime-v3-1' }}
+          region: ${{ vars.CLOUD_RUN_REGION || 'europe-west2' }}
+          source: .
+          flags: --allow-unauthenticated
+
+  verify-live-endpoints:
+    name: Verify Multi-Server Live Health & CORS
+    needs: [deploy-cloudflare-pages, trigger-render-deploy, deploy-cloud-run]
+    if: always() && needs.verify-stack.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Probe live endpoints and write summary
+        shell: bash
+        run: |
+          node -e '
+            const ORIGIN = "https://docsexprime-v3-1.pages.dev";
+            const targets = [
+              { name: "Cloudflare Pages (Frontend)", url: "https://docsexprime-v3-1.pages.dev/", api: false },
+              { name: "Render (Primary Backend)", url: "https://docsexprime-v3-1.onrender.com/api/auth/clinician/status", api: true },
+              { name: "Cloud Run (Backup Backend)", url: "https://docsexprime-v3-1-250394056850.europe-west2.run.app/api/auth/clinician/status", api: true }
+            ];
+            (async () => {
+              const lines = ["### Rapport Multi-Serveurs DocSexprime", "", "| Service | HTTP | CORS | Temps |", "|---|---:|:---:|---:|"];
+              for (const t of targets) {
+                const start = Date.now();
+                try {
+                  const res = await fetch(t.url, { headers: { Origin: ORIGIN }, signal: AbortSignal.timeout(15000) });
+                  const ms = Date.now() - start;
+                  const cors = t.api ? (res.headers.get("access-control-allow-origin") === ORIGIN ? "OK" : "MANQUANT") : "N/A";
+                  lines.push(`| ${t.name} | ${res.status} | ${cors} | ${ms} ms |`);
+                } catch (err) {
+                  const ms = Date.now() - start;
+                  lines.push(`| ${t.name} | ERR (${err.message}) | - | ${ms} ms |`);
+                }
+              }
+              const fs = require("fs");
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+              }
+              console.log(lines.join("\n"));
+            })();
+          '

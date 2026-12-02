@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { HelpCircle, AlertCircle, CheckSquare, MessageSquare, Clipboard, BookOpen, Shield, Play, Pause, Square, Volume2, Sparkles, VolumeX } from 'lucide-react';
+import { HelpCircle, AlertCircle, CheckSquare, MessageSquare, Clipboard, BookOpen, Shield, Play, Pause, Square, Volume2, Sparkles, VolumeX, Activity } from 'lucide-react';
 import { QAPair, Language } from '../types';
 import ArticlesManagementDashboard from './ArticlesManagementDashboard';
 import ClinicalGuidesLibrary from './ClinicalGuidesLibrary';
+import StackAdminAgent from './StackAdminAgent';
 import { apiFetch, fetchWithRetry, fetchJsonWithRetry } from '../utils/api';
 
 interface ClinicianDashboardProps {
@@ -233,7 +234,7 @@ export default function ClinicianDashboard({
     }
   };
 
-  const [activeDashboardTab, setActiveDashboardTab] = useState<'qa' | 'articles' | 'guides'>('qa');
+  const [activeDashboardTab, setActiveDashboardTab] = useState<'qa' | 'articles' | 'guides' | 'ops'>('qa');
 
   const unansweredQuestions = questions.filter(q => !q.answer);
   const selectedQuestion = questions.find(q => q.id === selectedQuestionId);
@@ -274,6 +275,17 @@ export default function ClinicianDashboard({
         >
           <BookOpen size={14} />
           {language === 'fr' ? 'Gestion des Articles Cliniques' : language === 'ar' ? 'إدارة المقالات العلمية' : 'Articles Management'}
+        </button>
+        <button
+          onClick={() => setActiveDashboardTab('ops')}
+          className={`pb-3 px-1 text-xs font-bold uppercase tracking-wider transition-all border-b-2 cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
+            activeDashboardTab === 'ops'
+              ? 'border-indigo-600 text-indigo-600'
+              : 'border-transparent text-slate-400 hover:text-slate-700'
+          }`}
+        >
+          <Activity size={14} />
+          {language === 'fr' ? 'Ops & Diagnostic IA' : language === 'ar' ? 'تشخيص الخوادم IA' : 'Stack Ops & AI'}
         </button>
       </div>
 
@@ -611,6 +623,12 @@ export default function ClinicianDashboard({
         </div>
       ) : activeDashboardTab === 'guides' ? (
         <ClinicalGuidesLibrary language={language} />
+      ) : activeDashboardTab === 'ops' ? (
+        <StackAdminAgent
+          language={language}
+          clinicianToken={clinicianToken}
+          onUnauthorized={onUnauthorized}
+        />
       ) : (
         <ArticlesManagementDashboard
           language={language}

@@ -611,6 +611,378 @@ app.get('/api/export/qa', requireClinicianAuth, (_req, res) => {
   });
 });
 
+// ─── Routes Agent Admin & Diagnostic Stack (Protégées Praticien) ──────────────
+const DIAGNOSTIC_ALLOWED_TARGETS: Array<{
+  id: string;
+  name: string;
+  url: string;
+  role: 'frontend' | 'primary_backend' | 'backup_backend';
+}> = [
+  {
+    id: 'cloudflare',
+    name: 'Cloudflare Pages (Frontend)',
+    url: 'https://docsexprime-v3-1.pages.dev',
+    role: 'frontend',
+  },
+  {
+    id: 'render',
+    name: 'Render (Backend Principal)',
+    url: 'https://docsexprime-v3-1.onrender.com',
+    role: 'primary_backend',
+  },
+  {
+    id: 'cloudrun',
+    name: 'Cloud Run (Backend Secours)',
+    url: 'https://docsexprime-v3-1-250394056850.europe-west2.run.app',
+    role: 'backup_backend',
+  },
+];
+
+const CORS_PROBE_ORIGIN = 'https://docsexprime-v3-1.pages.dev';
+
+interface ProbeTargetResult {
+  id: string;
+  name: string;
+  url: string;
+  role: 'frontend' | 'primary_backend' | 'backup_backend';
+  ok: boolean;
+  httpStatus: number | null;
+  latencyMs: number;
+  corsAllowed: boolean | null;
+  clinicianConfigured: boolean | null;
+  articlesCount: number | null;
+  error?: string;
+}
+
+async function probeAllowedTarget(
+  target: (typeof DIAGNOSTIC_ALLOWED_TARGETS)[number]
+): Promise<ProbeTargetResult> {
+  const start = Date.now();
+  try {
+    if (target.role === 'frontend') {
+      const res = await fetch(`${target.url}/`, {
+        signal: AbortSignal.timeout(8000),
+      });
+      return {
+        ...target,
+        ok: res.ok,
+        httpStatus: res.status,
+        latencyMs: Date.now() - start,
+        corsAllowed: null as boolean | null,
+        clinicianConfigured: null as boolean | null,
+        articlesCount: null as number | null,
+      };
+    }
+
+    const [statusRes, articlesRes] = await Promise.all([
+      fetch(`${target.url}/api/auth/clinician/status`, {
+        headers: { Origin: CORS_PROBE_ORIGIN },
+        signal: AbortSignal.timeout(8000),
+      }),
+      fetch(`${target.url}/api/articles`, {
+        headers: { Origin: CORS_PROBE_ORIGIN },
+        signal: AbortSignal.timeout(8000),
+      }),
+    ]);
+
+    const acao = statusRes.headers.get('access-control-allow-origin');
+    const corsAllowed = acao === CORS_PROBE_ORIGIN;
+    const statusJson = await statusRes.json().catch(() => null);
+    const articlesJson = await articlesRes.json().catch(() => null);
+
+    return {
+      ...target,
+      ok: statusRes.ok && articlesRes.ok,
+      httpStatus: statusRes.status,
+      latencyMs: Date.now() - start,
+      corsAllowed,
+      clinicianConfigured: typeof statusJson?.configured === 'boolean' ? statusJson.configured : null,
+      articlesCount: Array.isArray(articlesJson) ? articlesJson.length : null,
+    };
+  } catch (err: any) {
+    return {
+      ...target,
+      ok: false,
+      httpStatus: null,
+      latencyMs: Date.now() - start,
+      corsAllowed: target.role === 'frontend' ? null : false,
+      clinicianConfigured: null,
+      articlesCount: null,
+      error: String(err?.message || 'Unreachable').slice(0, 140),
+    };
+  }
+}
+
+app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) => {
+  try {
+    const includeAiProbe = Boolean(req.body?.includeAiProbe);
+
+    const allArticles = getAllArticles();
+    const allQuestions = getAllQuestions();
+    const unansweredQuestionsCount = allQuestions.filter((q) => !q.answer).length;
+
+    const runtime = {
+      nodeVersion: process.version,
+      nodeEnv: process.env.NODE_ENV || 'development',
+      uptimeSeconds: Math.round(process.uptime()),
+      articlesCount: allArticles.length,
+      questionsCount: allQuestions.length,
+      unansweredQuestionsCount,
+      ttsCacheEntries: ttsAudioCache.size,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      clinicianPasscodeEnvConfigured: Boolean(process.env.CLINICIAN_PASSCODE?.trim()),
+      sessionSecretConfigured: Boolean(process.env.SESSION_SECRET?.trim()),
+      mapsKeyConfigured: Boolean(
+        process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim()
+      ),
+      allowedOrigins: Array.from(allowedOriginsSet),
+    };
+
+    const targets = await Promise.all(DIAGNOSTIC_ALLOWED_TARGETS.map(probeAllowedTarget));
+
+    let aiProbe: {
+      tested: boolean;
+      status: string;
+      httpStatus: number | null;
+      latencyMs: number | null;
+      detail: string;
+    } = {
+      tested: false,
+      status: runtime.geminiConfigured ? 'configured' : 'missing_key',
+      httpStatus: null,
+      latencyMs: null,
+      detail: runtime.geminiConfigured
+        ? 'Clé GEMINI_API_KEY présente (cliquez sur « Tester aussi Gemini IA » pour lancer un test actif).'
+        : 'Clé GEMINI_API_KEY absente.',
+    };
+
+    if (includeAiProbe) {
+      const ai = getGenAI(9000);
+      if (!ai) {
+        aiProbe = {
+          tested: true,
+          status: 'missing_key',
+          httpStatus: null,
+          latencyMs: 0,
+          detail: 'GEMINI_API_KEY absente dans les variables serveur.',
+        };
+      } else {
+        const t0 = Date.now();
+        try {
+          const probeRes = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: 'OK',
+            config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+          });
+          aiProbe = {
+            tested: true,
+            status: probeRes.text?.trim() ? 'ok' : 'empty',
+            httpStatus: 200,
+            latencyMs: Date.now() - t0,
+            detail: probeRes.text?.trim() ? 'Gemini répond normalement.' : 'Réponse vide reçue.',
+          };
+        } catch (err: any) {
+          const mapped = isNonRetryableGeminiError(err);
+          const errStatus = Number(err?.status || err?.statusCode || mapped?.status || 503);
+          aiProbe = {
+            tested: true,
+            status:
+              mapped?.code === 'INVALID_API_KEY'
+                ? 'invalid_key'
+                : mapped?.code === 'RATE_LIMIT'
+                ? 'rate_limit'
+                : 'overloaded',
+            httpStatus: errStatus,
+            latencyMs: Date.now() - t0,
+            detail: String(err?.message || 'Erreur Gemini').slice(0, 160),
+          };
+        }
+      }
+    }
+
+    const issues: Array<{
+      severity: 'critical' | 'warning' | 'ok';
+      code: string;
+      title: string;
+      detail: string;
+      action: string;
+    }> = [];
+
+    if (!runtime.geminiConfigured) {
+      issues.push({
+        severity: 'critical',
+        code: 'MISSING_GEMINI_KEY',
+        title: 'Clé GEMINI_API_KEY absente',
+        detail: "L'assistant Amel IA et la synthèse vocale Gemini serveur ne peuvent pas démarrer.",
+        action: 'Ajoutez GEMINI_API_KEY dans les variables serveur (AI Studio / Render / Cloud Run).',
+      });
+    }
+
+    if (!runtime.sessionSecretConfigured) {
+      issues.push({
+        severity: 'warning',
+        code: 'EPHEMERAL_SESSION_SECRET',
+        title: 'SESSION_SECRET non partagé entre instances',
+        detail:
+          'Un secret temporaire en mémoire est utilisé : en cas de basculement Render ↔ Cloud Run, les praticiens devront se reconnecter.',
+        action: 'Définissez la même valeur aléatoire SESSION_SECRET sur Render et sur Cloud Run.',
+      });
+    }
+
+    for (const target of targets) {
+      if (!target.ok) {
+        issues.push({
+          severity: target.role === 'backup_backend' ? 'warning' : 'critical',
+          code: `TARGET_DOWN_${target.id.toUpperCase()}`,
+          title: `${target.name} indisponible`,
+          detail: target.error || `Statut HTTP ${target.httpStatus ?? 'inconnu'}`,
+          action:
+            target.role === 'primary_backend'
+              ? 'Vérifiez les logs Render et laissez le basculement Cloud Run actif.'
+              : 'Vérifiez la révision active et le déploiement sur ce service.',
+        });
+      } else if (target.role !== 'frontend' && !target.corsAllowed) {
+        issues.push({
+          severity: 'warning',
+          code: `CORS_MISSING_${target.id.toUpperCase()}`,
+          title: `CORS Cloudflare Pages manquant sur ${target.name}`,
+          detail: `L'origine ${CORS_PROBE_ORIGIN} n'est pas renvoyée dans Access-Control-Allow-Origin.`,
+          action: `Ajoutez ${CORS_PROBE_ORIGIN} dans ALLOWED_ORIGINS sur ${target.name} et redéployez.`,
+        });
+      }
+    }
+
+    if (aiProbe.tested && aiProbe.status !== 'ok') {
+      issues.push({
+        severity: aiProbe.status === 'invalid_key' ? 'critical' : 'warning',
+        code: `GEMINI_${aiProbe.status.toUpperCase()}`,
+        title:
+          aiProbe.status === 'rate_limit'
+            ? 'Quota gratuit Gemini atteint (429)'
+            : aiProbe.status === 'invalid_key'
+            ? 'Clé GEMINI_API_KEY refusée'
+            : 'Surcharge temporaire Gemini (503)',
+        detail: aiProbe.detail,
+        action:
+          aiProbe.status === 'invalid_key'
+            ? 'Remplacez GEMINI_API_KEY dans Settings > Secrets, Render et Cloud Run.'
+            : 'Le basculement vers le serveur de secours, le cache TTS et la voix navigateur restent actifs ; activez la facturation sur la clé API pour lever le plafond gratuit.',
+      });
+    }
+
+    if (issues.length === 0) {
+      issues.push({
+        severity: 'ok',
+        code: 'ALL_SYSTEMS_HEALTHY',
+        title: 'Toute la stack multi-serveurs est saine',
+        detail: 'Cloudflare Pages, Render, Cloud Run, CORS et la configuration locale répondent correctement.',
+        action: 'Aucune intervention requise.',
+      });
+    }
+
+    res.json({
+      timestamp: new Date().toISOString(),
+      runtime,
+      aiProbe,
+      targets,
+      issues,
+    });
+  } catch (err: any) {
+    console.error('Error in /api/admin/diagnostics/run:', err);
+    res.status(500).json({ error: err?.message || 'Diagnostics failed' });
+  }
+});
+
+app.post('/api/admin/diagnostics/analyze', requireClinicianAuth, async (req, res) => {
+  const { question, snapshot, language = 'fr' } = req.body || {};
+  const cleanQuestion =
+    typeof question === 'string' && question.trim()
+      ? question.trim().slice(0, 1500)
+      : 'Analyse ce rapport de stack technique et donne les actions prioritaires.';
+
+  const ai = getGenAI(15000);
+  if (!ai) {
+    return res.status(500).json({
+      error: getLocalizedAdvisorError(language, 'missing_key'),
+      code: 'MISSING_API_KEY',
+    });
+  }
+
+  const safeSnapshot = snapshot
+    ? JSON.stringify({
+        timestamp: snapshot.timestamp,
+        runtime: snapshot.runtime,
+        aiProbe: snapshot.aiProbe,
+        targets: snapshot.targets,
+        issues: snapshot.issues,
+      }).slice(0, 6000)
+    : 'No snapshot provided.';
+
+  const langHint =
+    language === 'ar'
+      ? 'Respond clearly in Arabic.'
+      : language === 'en'
+      ? 'Respond clearly in English.'
+      : 'Respond clearly in French.';
+
+  const opsInstruction = `You are the "DocSexprime Stack Ops Advisor", a senior DevOps & full-stack troubleshooting assistant for the DocSexprime Tunisie v4.0 platform.
+Architecture context:
+- Static frontend hosted on Cloudflare Pages (https://docsexprime-v3-1.pages.dev) and InfinityFree (https://docsexprime-tunisie.site.je), built with Vite + VITE_API_BASE_URL (Render) + VITE_API_FALLBACK_URL (Cloud Run).
+- Primary backend on Render (https://docsexprime-v3-1.onrender.com) and backup backend on Google Cloud Run (https://docsexprime-v3-1-250394056850.europe-west2.run.app), Node.js + Express + better-sqlite3 + @google/genai.
+- CI/CD multi-server workflow in .github/workflows/deploy-multi-stack.yml and .github/workflows/deploy-infinityfree.yml.
+- Never ask the user to paste secret values into chat or client code; always refer to GitHub Repository Secrets, Render Environment, or Cloud Run Variables.
+- ${langHint} Keep recommendations concrete, concise, ordered by priority, and strictly grounded in the diagnostic snapshot provided.`;
+
+  const promptContent = `Diagnostic snapshot:\n${safeSnapshot}\n\nAdmin request:\n${cleanQuestion}`;
+
+  const modelAttempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; backoffMs: number }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 500 },
+    { model: 'gemini-3.1-flash-lite', backoffMs: 0 },
+  ];
+
+  let lastError: any = null;
+  for (let i = 0; i < modelAttempts.length; i++) {
+    const { model, thinkingLevel, backoffMs } = modelAttempts[i];
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: promptContent,
+        config: thinkingLevel
+          ? { systemInstruction: opsInstruction, thinkingConfig: { thinkingLevel } }
+          : { systemInstruction: opsInstruction },
+      });
+      const text = response.text?.trim();
+      if (!text) throw new Error('Empty AI analysis response');
+      return res.json({ analysis: text });
+    } catch (err: any) {
+      lastError = err;
+      const mapped = isNonRetryableGeminiError(err);
+      if (mapped?.code === 'INVALID_API_KEY') break;
+      if (backoffMs > 0 && i < modelAttempts.length - 1) {
+        await new Promise((r) => setTimeout(r, backoffMs));
+      }
+    }
+  }
+
+  const mapped = isNonRetryableGeminiError(lastError);
+  if (mapped?.code === 'INVALID_API_KEY') {
+    return res.status(401).json({
+      error: getLocalizedAdvisorError(language, 'invalid_key'),
+      code: 'INVALID_API_KEY',
+    });
+  }
+  if (mapped?.code === 'RATE_LIMIT') {
+    return res.status(429).json({
+      error: getLocalizedAdvisorError(language, 'rate_limit'),
+      code: 'RATE_LIMIT',
+    });
+  }
+  return res.status(503).json({
+    error: getLocalizedAdvisorError(language, 'overloaded'),
+    code: 'UPSTREAM_ERROR',
+  });
+});
+
 // ─── Routes API Journal Personnel (Cloud SQL + Firebase Auth) ────────────────
 app.get('/api/sql/journal', requireAuth, async (req: AuthRequest, res) => {
   try {
