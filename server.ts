@@ -923,12 +923,37 @@ Tunisia-specific public health & legal context (cite only when relevant to the u
   }
 });
 
+// Bounded in-memory TTS audio cache to preserve daily TTS quota on repeated article reads
+const ttsAudioCache = new Map<string, string>();
+const MAX_TTS_CACHE_ENTRIES = 40;
+
 // API Route: Text-To-Speech for Articles using gemini-3.8-flash-lite-tts
 app.post('/api/articles/tts', async (req, res) => {
   const { text, language, voice } = req.body;
 
   if (!text || !text.trim()) {
     return res.status(400).json({ error: 'Text is required for synthesis' });
+  }
+
+  const sanitizedText = text
+    .replace(/\*\*|#|_|🔬/g, '')
+    .trim();
+
+  let voiceName = voice || 'Zephyr';
+  if (!voice) {
+    if (language === 'ar') voiceName = 'Kore';
+    else if (language === 'en') voiceName = 'Puck';
+    else voiceName = 'Zephyr';
+  }
+
+  const cacheKey = createHash('sha256')
+    .update(`${language || 'fr'}:${voiceName}:${sanitizedText}`)
+    .digest('hex');
+  const cachedWav = ttsAudioCache.get(cacheKey);
+  if (cachedWav) {
+    ttsAudioCache.delete(cacheKey);
+    ttsAudioCache.set(cacheKey, cachedWav);
+    return res.json({ audio: cachedWav, cached: true });
   }
 
   const ai = getGenAI();
@@ -941,17 +966,6 @@ app.post('/api/articles/tts', async (req, res) => {
   }
 
   try {
-    const sanitizedText = text
-      .replace(/\*\*|#|_|🔬/g, '')
-      .trim();
-
-    let voiceName = voice || 'Zephyr';
-    if (!voice) {
-      if (language === 'ar') voiceName = 'Kore';
-      else if (language === 'en') voiceName = 'Puck';
-      else voiceName = 'Zephyr';
-    }
-
     const ttsResponse = await ai.models.generateContent({
       model: 'gemini-3.8-flash-lite-tts',
       contents: [{ parts: [{ text: `Synthesize clearly: ${sanitizedText}` }] }],
@@ -992,9 +1006,16 @@ app.post('/api/articles/tts', async (req, res) => {
 
     const wavBuffer = Buffer.concat([header, pcmBuffer]);
     const wavBase64 = wavBuffer.toString('base64');
+    const dataUrl = `data:audio/wav;base64,${wavBase64}`;
+
+    if (ttsAudioCache.size >= MAX_TTS_CACHE_ENTRIES) {
+      const oldestKey = ttsAudioCache.keys().next().value;
+      if (oldestKey) ttsAudioCache.delete(oldestKey);
+    }
+    ttsAudioCache.set(cacheKey, dataUrl);
 
     res.json({
-      audio: `data:audio/wav;base64,${wavBase64}`
+      audio: dataUrl
     });
   } catch (err: any) {
     console.warn('TTS API warning (fallback navigateur):', err.message);

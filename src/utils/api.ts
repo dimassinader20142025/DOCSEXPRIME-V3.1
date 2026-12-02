@@ -113,9 +113,9 @@ export async function apiFetch(
     try {
       const response = await fetchWithTimeout(targetUrl, options, perAttemptTimeoutMs);
 
-      if (response.status >= 500 || isHtmlApiFallback(path, response)) {
-        // Do not put a backend in global 60s cooldown on 503 transient AI overload
-        if (response.status !== 503) {
+      if (response.status >= 500 || response.status === 429 || isHtmlApiFallback(path, response)) {
+        // Do not put a backend in global 60s cooldown on 429/503 transient AI quota or overload
+        if (response.status !== 503 && response.status !== 429) {
           backendCooldownUntil.set(idx, Date.now() + FAILOVER_COOLDOWN_MS);
         }
         lastBadResponse = response;
