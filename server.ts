@@ -104,20 +104,33 @@ function getPort(): number {
 const PORT = getPort();
 
 // ─── Sécurité & Sessions Praticien ────────────────────────────────────────────
-const envSessionSecret = process.env.SESSION_SECRET?.trim();
+const rawEnvSessionSecret = process.env.SESSION_SECRET?.trim();
 const envPasscodeForSecret = process.env.CLINICIAN_PASSCODE?.trim();
-const SESSION_SECRET_SOURCE: 'env' | 'derived_from_passcode' | 'ephemeral' = envSessionSecret
+const derivedPasscodeSecret = envPasscodeForSecret
+  ? createHmac('sha256', envPasscodeForSecret)
+      .update('docsexprime-clinician-session-v1')
+      .digest('hex')
+  : null;
+
+// Primary secret used for signing new tokens issued by this instance
+const SESSION_SECRET = rawEnvSessionSecret || derivedPasscodeSecret || randomBytes(32).toString('hex');
+const SESSION_SECRET_SOURCE: 'env' | 'derived_from_passcode' | 'ephemeral' = rawEnvSessionSecret
   ? 'env'
   : envPasscodeForSecret
   ? 'derived_from_passcode'
   : 'ephemeral';
-const SESSION_SECRET = envSessionSecret
-  ? envSessionSecret
-  : envPasscodeForSecret
-  ? createHmac('sha256', envPasscodeForSecret)
-      .update('docsexprime-clinician-session-v1')
-      .digest('hex')
-  : randomBytes(32).toString('hex');
+
+// All valid candidate secrets accepted for verifying tokens across instances
+const ACCEPTED_SESSION_SECRETS: string[] = Array.from(
+  new Set(
+    [
+      ...(rawEnvSessionSecret ? rawEnvSessionSecret.split(',').map((s) => s.trim()) : []),
+      derivedPasscodeSecret,
+      SESSION_SECRET,
+    ].filter(Boolean) as string[]
+  )
+);
+
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 heures
 const revokedTokens = new Map<string, number>();
 
@@ -179,14 +192,23 @@ function verifyClinicianToken(token: string): ClinicianTokenPayload | null {
   const [payloadB64, sigB64] = parts;
   if (!payloadB64 || !sigB64) return null;
 
-  const expectedSig = createHmac('sha256', SESSION_SECRET).update(payloadB64).digest();
   let providedSig: Buffer;
   try {
     providedSig = Buffer.from(sigB64, 'base64url');
   } catch {
     return null;
   }
-  if (expectedSig.length !== providedSig.length || !timingSafeEqual(expectedSig, providedSig)) {
+
+  let signatureValid = false;
+  for (const secret of ACCEPTED_SESSION_SECRETS) {
+    const candidateSig = createHmac('sha256', secret).update(payloadB64).digest();
+    if (candidateSig.length === providedSig.length && timingSafeEqual(candidateSig, providedSig)) {
+      signatureValid = true;
+      break;
+    }
+  }
+
+  if (!signatureValid) {
     return null;
   }
 
