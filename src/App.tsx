@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useMemo } from 'react';
 import { 
   Heart, 
   HelpCircle, 
@@ -26,17 +26,14 @@ import {
   Cloud,
   HardDrive
 } from 'lucide-react';
-import { User as FirebaseUser } from 'firebase/auth';
+import type { User as FirebaseUser } from 'firebase/auth';
 import { translations } from './data/translations';
 import { Article, DirectoryStructureType, Language } from './types';
 import ArticlesSection from './components/ArticlesSection';
 import AmelChat from './components/AmelChat';
 import ForumQA from './components/ForumQA';
 import QuizSection from './components/QuizSection';
-import ClinicianDashboard from './components/ClinicianDashboard';
-import ResourceMap from './components/ResourceMap';
 import DecisionTreesSection from './components/DecisionTreesSection';
-import GoogleDriveWorkspace from './components/GoogleDriveWorkspace';
 import PWAInstallButton from './components/PWAInstallButton';
 import OfflineIndicator from './components/OfflineIndicator';
 import { articles } from './data/articles';
@@ -44,26 +41,27 @@ import { quizzes } from './data/quizzes';
 import { decisionTrees } from './data/decisionTrees';
 import { supportStructures } from './data/directory';
 import { apiFetch, fetchJsonWithRetry } from './utils/api';
-import {
-  clearAccessToken,
-  googleSignIn,
-  initAuth,
-  logout as firebaseLogout,
-  testConnection,
-} from './firebase';
 import { uploadDriveFile } from './services/driveService';
-import {
+import type {
   BookmarkRecord,
   ClinicalNoteRecord,
   DriveExportLogRecord,
-  ensureUserWorkspace,
-  recordDriveExport,
-  subscribeBookmarks,
-  subscribeDriveExports,
-  subscribeNotes,
-  toggleArticleBookmark,
-  toValidFirestoreId,
 } from './services/workspaceFirestoreService';
+
+// Firebase/Firestore, les graphiques et les espaces de travail sont chargés
+// uniquement à l'usage, hors du bundle initial.
+const ResourceMap = lazy(() => import('./components/ResourceMap'));
+const ClinicianDashboard = lazy(() => import('./components/ClinicianDashboard'));
+const GoogleDriveWorkspace = lazy(() => import('./components/GoogleDriveWorkspace'));
+
+function SectionFallback() {
+  return (
+    <div className="flex items-center justify-center py-16" role="status" aria-live="polite">
+      <div className="h-8 w-8 animate-spin rounded-full border-2 border-slate-300 border-t-teal-600" />
+      <span className="sr-only">Chargement…</span>
+    </div>
+  );
+}
 
 export default function App() {
   const [language, setLanguage] = useState<Language>('fr');
@@ -142,48 +140,72 @@ export default function App() {
 
   // Verify Firestore connection on startup and subscribe to Firebase Auth state
   useEffect(() => {
-    void testConnection();
-    const unsubscribe = initAuth(
-      (user, token) => {
-        setFirebaseUser(user);
-        setDriveAccessToken(token);
-      },
-      () => {
-        setFirebaseUser(null);
-        setDriveAccessToken(null);
-        setCloudBookmarks([]);
-        setCloudNotes([]);
-        setCloudDriveExports([]);
-      }
-    );
-    return () => unsubscribe();
+    let unsubscribe: (() => void) | undefined;
+    let cancelled = false;
+
+    void (async () => {
+      const { initAuth, testConnection } = await import('./firebase');
+      if (cancelled) return;
+
+      void testConnection();
+      const stop = initAuth(
+        (user, token) => {
+          setFirebaseUser(user);
+          setDriveAccessToken(token);
+        },
+        () => {
+          setFirebaseUser(null);
+          setDriveAccessToken(null);
+          setCloudBookmarks([]);
+          setCloudNotes([]);
+          setCloudDriveExports([]);
+        }
+      );
+
+      if (cancelled) stop();
+      else unsubscribe = stop;
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
   }, []);
 
   // Ensure user workspace root/private profile exist and attach Firestore listeners when signed in
   useEffect(() => {
-    if (!firebaseUser) return;
+    const user = firebaseUser;
+    if (!user) return;
     let active = true;
-    let unsubBookmarks: (() => void) | undefined;
-    let unsubNotes: (() => void) | undefined;
-    let unsubExports: (() => void) | undefined;
+    const unsubscribers: Array<() => void> = [];
 
-    const uid = toValidFirestoreId(firebaseUser.uid, 'user');
-    void ensureUserWorkspace(firebaseUser, language)
-      .then(() => {
+    void (async () => {
+      const {
+        ensureUserWorkspace,
+        subscribeBookmarks,
+        subscribeDriveExports,
+        subscribeNotes,
+        toValidFirestoreId,
+      } = await import('./services/workspaceFirestoreService');
+      if (!active) return;
+
+      const uid = toValidFirestoreId(user.uid, 'user');
+      try {
+        await ensureUserWorkspace(user, language);
         if (!active) return;
-        unsubBookmarks = subscribeBookmarks(uid, setCloudBookmarks);
-        unsubNotes = subscribeNotes(uid, setCloudNotes);
-        unsubExports = subscribeDriveExports(uid, setCloudDriveExports);
-      })
-      .catch((err) => {
+        unsubscribers.push(
+          subscribeBookmarks(uid, setCloudBookmarks),
+          subscribeNotes(uid, setCloudNotes),
+          subscribeDriveExports(uid, setCloudDriveExports)
+        );
+      } catch (err) {
         console.error('Workspace initialization failed:', err);
-      });
+      }
+    })();
 
     return () => {
       active = false;
-      unsubBookmarks?.();
-      unsubNotes?.();
-      unsubExports?.();
+      unsubscribers.forEach((unsubscribe) => unsubscribe());
     };
   }, [firebaseUser, language]);
 
@@ -338,6 +360,7 @@ export default function App() {
   };
 
   const handleCloudSignIn = async () => {
+    const { googleSignIn } = await import('./firebase');
     const result = await googleSignIn();
     if (result) {
       setFirebaseUser(result.user);
@@ -346,7 +369,8 @@ export default function App() {
   };
 
   const handleCloudSignOut = async () => {
-    await firebaseLogout();
+    const { logout } = await import('./firebase');
+    await logout();
     setFirebaseUser(null);
     setDriveAccessToken(null);
     setCloudBookmarks([]);
@@ -354,7 +378,8 @@ export default function App() {
     setCloudDriveExports([]);
   };
 
-  const handleTokenInvalidated = () => {
+  const handleTokenInvalidated = async () => {
+    const { clearAccessToken } = await import('./firebase');
     clearAccessToken();
     setDriveAccessToken(null);
   };
@@ -364,6 +389,9 @@ export default function App() {
       setActiveTab('cloud');
       return;
     }
+    const { toggleArticleBookmark, toValidFirestoreId } = await import(
+      './services/workspaceFirestoreService'
+    );
     const uid = toValidFirestoreId(firebaseUser.uid, 'user');
     const isBookmarked = bookmarkedArticleIds.has(toValidFirestoreId(article.id, 'article'));
     await toggleArticleBookmark(uid, article, language, isBookmarked);
@@ -588,6 +616,7 @@ export default function App() {
       let token = driveAccessToken;
       let activeUser = firebaseUser;
       if (!token || !activeUser) {
+        const { googleSignIn } = await import('./firebase');
         const authRes = await googleSignIn();
         if (!authRes) throw new Error('Google sign-in cancelled');
         token = authRes.accessToken;
@@ -619,6 +648,9 @@ export default function App() {
         mimeType: 'application/json',
       });
 
+      const { ensureUserWorkspace, recordDriveExport, toValidFirestoreId } = await import(
+        './services/workspaceFirestoreService'
+      );
       const uid = toValidFirestoreId(activeUser.uid, 'user');
       await ensureUserWorkspace(activeUser, language);
       await recordDriveExport(uid, {
@@ -1311,24 +1343,28 @@ export default function App() {
               />
             )}
             {activeTab === 'map' && (
-              <ResourceMap
-                language={language}
-                initialFilterType={directoryFilterType}
-              />
+              <Suspense fallback={<SectionFallback />}>
+                <ResourceMap
+                  language={language}
+                  initialFilterType={directoryFilterType}
+                />
+              </Suspense>
             )}
             {activeTab === 'cloud' && (
-              <GoogleDriveWorkspace
-                language={language}
-                user={firebaseUser}
-                accessToken={driveAccessToken}
-                bookmarks={cloudBookmarks}
-                notes={cloudNotes}
-                driveExports={cloudDriveExports}
-                onSignIn={handleCloudSignIn}
-                onSignOut={handleCloudSignOut}
-                onTokenInvalidated={handleTokenInvalidated}
-                onOpenArticle={handleSelectArticle}
-              />
+              <Suspense fallback={<SectionFallback />}>
+                <GoogleDriveWorkspace
+                  language={language}
+                  user={firebaseUser}
+                  accessToken={driveAccessToken}
+                  bookmarks={cloudBookmarks}
+                  notes={cloudNotes}
+                  driveExports={cloudDriveExports}
+                  onSignIn={handleCloudSignIn}
+                  onSignOut={handleCloudSignOut}
+                  onTokenInvalidated={handleTokenInvalidated}
+                  onOpenArticle={handleSelectArticle}
+                />
+              </Suspense>
             )}
           </div>
         )}
@@ -1392,11 +1428,13 @@ export default function App() {
               </div>
             </div>
 
-            <ClinicianDashboard
-              language={language}
-              clinicianToken={clinicianToken}
-              onUnauthorized={handleClinicianUnauthorized}
-            />
+            <Suspense fallback={<SectionFallback />}>
+              <ClinicianDashboard
+                language={language}
+                clinicianToken={clinicianToken}
+                onUnauthorized={handleClinicianUnauthorized}
+              />
+            </Suspense>
           </div>
         )}
 
