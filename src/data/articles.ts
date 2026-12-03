@@ -89,7 +89,7 @@ export const rubrics: Rubric[] = [
       en: "Managing intimate anxiety, self-esteem, social pressure, sleep, and psycho-emotional balance for youth."
     },
     bgColor: "bg-teal-50 text-teal-900 border-teal-200",
-    imageUrl: "/images/mental_health_calm.jpg"
+    imageUrl: "/images/mental_health_calm.webp"
   }
 ];
 
@@ -987,7 +987,7 @@ Evidence-Based Ways to Restore Calm:
 
 Confidential support is available through Tunisian clinical psychologists, sexologists, ONFP clinics, and hospital mental health services.`
     },
-    imageUrl: "/images/mental_health_calm.jpg",
+    imageUrl: "/images/mental_health_calm.webp",
     isVideo: true,
     videoUrl: "https://www.youtube.com/watch?v=inpok4MKVLM",
     references: "Masters, W. H., & Johnson, V. E. (1970). Human Sexual Inadequacy. Little, Brown.\nBancroft, J. (2009). Human Sexuality and Its Problems (3rd ed.). Churchill Livingstone.\nSociété Tunisienne de Psychiatrie et de Pédopsychiatrie (STPP) — Recommandations sur la prise en charge de l'anxiété.",
@@ -1052,7 +1052,7 @@ Practicing Healthy Emotional Boundaries:
 
 If emotional pressure escalates into harassment or abuse in Tunisia, call the free 24/7 national helpline 1899.`
     },
-    imageUrl: "/images/self_esteem_support.jpg",
+    imageUrl: "/images/self_esteem_support.webp",
     isVideo: false,
     references: "World Health Organization (WHO, 2021). Guidelines on mental health promotive and preventive interventions for adolescents.\nRosenberg, M. (1965). Society and the adolescent self-image. Princeton University Press.\nMinistère de la Santé (Tunisie) — Programme National de Santé Mentale.",
     scientific: false
@@ -1110,7 +1110,7 @@ Daily Mental Hygiene Checklist:
 - Engage in regular physical movement to boost endogenous endorphins and serotonin.
 - Seek professional care (clinical psychologists, public psychiatric clinics such as CHU Razi, or campus counseling) if low mood, severe insomnia, or distress persists beyond two weeks.`
     },
-    imageUrl: "/images/digital_balance_rest.jpg",
+    imageUrl: "/images/digital_balance_rest.webp",
     isVideo: true,
     videoUrl: "https://www.youtube.com/watch?v=5MuIMqhT8DM",
     references: "Walker, M. (2017). Why We Sleep: Unlocking the Power of Sleep and Dreams. Scribner.\nLeproult, R., & Van Cauter, E. (2011). Effect of 1 week of sleep restriction on testosterone levels in young healthy men. JAMA, 305(21), 2173-2174.\nAmerican Psychological Association (APA, 2023). Teens, Sleep, and Digital Well-being.",

@@ -698,7 +698,7 @@ export default function ArticlesSection({
                         openedArticle.imageUrl.startsWith('/') ||
                         openedArticle.imageUrl.startsWith('http')
                           ? openedArticle.imageUrl
-                          : '/images/mental_health_calm.jpg'
+                          : '/images/mental_health_calm.webp'
                       }
                       alt={openedArticle.title[language]}
                       referrerPolicy="no-referrer"

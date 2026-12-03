@@ -1569,8 +1569,36 @@ async function startServer() {
       });
     } else {
       const distPath = path.join(process.cwd(), 'dist');
-      app.use(express.static(distPath));
+
+      // Long-term immutable cache for hashed production assets (1 year)
+      app.use(
+        '/assets',
+        express.static(path.join(distPath, 'assets'), {
+          maxAge: '1y',
+          immutable: true,
+        })
+      );
+
+      // Static assets root with no-cache for SPA shell and PWA files
+      app.use(
+        express.static(distPath, {
+          setHeaders: (res, filePath) => {
+            if (
+              filePath.endsWith('index.html') ||
+              filePath.endsWith('sw.js') ||
+              filePath.endsWith('registerSW.js') ||
+              filePath.endsWith('manifest.webmanifest')
+            ) {
+              res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            } else if (filePath.match(/\.(webp|png|jpg|jpeg|svg|ico)$/)) {
+              res.setHeader('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+            }
+          },
+        })
+      );
+
       app.get('*', (_req, res) => {
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
