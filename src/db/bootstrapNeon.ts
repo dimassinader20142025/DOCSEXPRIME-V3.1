@@ -27,27 +27,36 @@ export async function tryBootstrapNeonDsn(): Promise<boolean> {
   if (getPostgresUrl()) return true;
   if (!process.env.SQL_HOST?.trim().startsWith('/cloudsql')) return false;
 
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 12000);
-  try {
-    const idToken = await fetchIdentityToken();
-    const res = await fetch(BRIDGE_URL, {
-      headers: { Authorization: `Bearer ${idToken}` },
-      signal: abort.signal,
-    });
-    if (!res.ok) {
-      console.warn(`[DB] Pont Neon : HTTP ${res.status} — POSTGRES_URL inchangé`);
-      return false;
+  // Render's free tier sleeps when idle and needs ~50s to wake; retry before
+  // giving up, otherwise Cloud Run would boot into an isolated SQLite store.
+  const attempts = 4;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 25000);
+    try {
+      const idToken = await fetchIdentityToken();
+      const res = await fetch(BRIDGE_URL, {
+        headers: { Authorization: `Bearer ${idToken}` },
+        signal: abort.signal,
+      });
+      if (!res.ok) {
+        console.warn(`[DB] Pont Neon : HTTP ${res.status} (tentative ${attempt}/${attempts})`);
+      } else {
+        const data = (await res.json()) as { url?: string };
+        if (data.url?.startsWith('postgresql://')) {
+          setPostgresUrl(data.url);
+          console.log('[DB] Pont Neon actif — DSN récupéré auprès du service Render (mémoire uniquement)');
+          return true;
+        }
+      }
+    } catch (err: any) {
+      console.warn(
+        `[DB] Pont Neon injoignable (${String(err?.message || err).slice(0, 100)}) — tentative ${attempt}/${attempts}`
+      );
+    } finally {
+      clearTimeout(timer);
     }
-    const data = (await res.json()) as { url?: string };
-    if (!data.url?.startsWith('postgresql://')) return false;
-    setPostgresUrl(data.url);
-    console.log('[DB] Pont Neon actif — DSN récupéré auprès du service Render (mémoire uniquement)');
-    return true;
-  } catch (err: any) {
-    console.warn(`[DB] Pont Neon injoignable (${String(err?.message || err).slice(0, 120)})`);
-    return false;
-  } finally {
-    clearTimeout(timer);
+    if (attempt < attempts) await new Promise((r) => setTimeout(r, 12000));
   }
+  return false;
 }
