@@ -21,23 +21,69 @@ const configuredUrls = Array.from(
 
 const API_BASE_URLS: string[] = configuredUrls.length > 0 ? configuredUrls : [''];
 
-// Active backend state tracking for UI diagnostics / indicators
-let activeBackendIndex = 0;
-let activeBackendUrl = API_BASE_URLS[0] || '';
+export interface ActiveBackendInfo {
+  index: number | null;
+  url: string | null;
+  reachable: boolean;
+  updatedAt: number | null;
+}
 
-export function getActiveBackendInfo(): { index: number; url: string; label: string } {
-  const url = activeBackendUrl || (typeof window !== 'undefined' ? window.location.origin : '');
-  const isPrimary = activeBackendIndex === 0;
-  const label = isPrimary
-    ? 'Render (Principal)'
-    : url.includes('run.app')
-    ? 'Cloud Run (Secours)'
-    : `Instance #${activeBackendIndex + 1}`;
-  return {
-    index: activeBackendIndex,
-    url,
-    label,
+const INITIAL_ACTIVE_BACKEND: ActiveBackendInfo = {
+  index: null,
+  url: null,
+  reachable: true,
+  updatedAt: null,
+};
+
+let activeBackend: ActiveBackendInfo = INITIAL_ACTIVE_BACKEND;
+const activeBackendListeners = new Set<() => void>();
+
+function publishActiveBackend(next: ActiveBackendInfo) {
+  if (
+    activeBackend.index === next.index &&
+    activeBackend.url === next.url &&
+    activeBackend.reachable === next.reachable
+  ) {
+    return;
+  }
+  activeBackend = next;
+  activeBackendListeners.forEach((listener) => listener());
+}
+
+export function getActiveBackendInfo(): ActiveBackendInfo {
+  return activeBackend;
+}
+
+export function subscribeToActiveBackend(listener: () => void): () => void {
+  activeBackendListeners.add(listener);
+  return () => {
+    activeBackendListeners.delete(listener);
   };
+}
+
+function resolveBackendIndex(targetUrl: string): number | null {
+  if (API_BASE_URLS.length === 1) {
+    if (!API_BASE_URLS[0]) return 0;
+    return targetUrl.startsWith(API_BASE_URLS[0]) ? 0 : null;
+  }
+  const index = API_BASE_URLS.findIndex((base) => base && targetUrl.startsWith(base));
+  return index >= 0 ? index : null;
+}
+
+function recordBackendSuccess(index: number, targetUrl: string) {
+  let url = window.location.origin;
+  try {
+    url = new URL(targetUrl, window.location.origin).origin;
+  } catch {}
+  publishActiveBackend({ index, url, reachable: true, updatedAt: Date.now() });
+}
+
+function recordBackendFailure() {
+  publishActiveBackend({ ...activeBackend, reachable: false, updatedAt: Date.now() });
+}
+
+function isHealthyApiResponse(path: string, response: Response): boolean {
+  return response.status < 500 && !isHtmlApiFallback(path, response);
 }
 
 // Cooldown tracker so a downed primary does not add latency to every subsequent click
@@ -117,12 +163,39 @@ export async function apiFetch(
   perAttemptTimeoutMs = 20_000
 ): Promise<Response> {
   if (/^https?:\/\//i.test(path) || API_BASE_URLS.length === 1) {
-    return fetchWithTimeout(apiUrl(path), options, perAttemptTimeoutMs);
+    const targetUrl = apiUrl(path);
+    const index = resolveBackendIndex(targetUrl);
+    try {
+      const response = await fetchWithTimeout(targetUrl, options, perAttemptTimeoutMs);
+      if (index !== null) {
+        if (isHealthyApiResponse(path, response)) {
+          recordBackendSuccess(index, targetUrl);
+        } else {
+          recordBackendFailure();
+        }
+      }
+      return response;
+    } catch (err) {
+      if (index !== null) recordBackendFailure();
+      throw err;
+    }
   }
 
   // Instance-scoped admin diagnostics should target the primary backend only
   if (path.startsWith('/api/admin/')) {
-    return fetchWithTimeout(apiUrl(path, API_BASE_URLS[0]), options, perAttemptTimeoutMs);
+    const targetUrl = apiUrl(path, API_BASE_URLS[0]);
+    try {
+      const response = await fetchWithTimeout(targetUrl, options, perAttemptTimeoutMs);
+      if (isHealthyApiResponse(path, response)) {
+        recordBackendSuccess(0, targetUrl);
+      } else {
+        recordBackendFailure();
+      }
+      return response;
+    } catch (err) {
+      recordBackendFailure();
+      throw err;
+    }
   }
 
   const hasAuthHeader = new Headers(options?.headers).has('authorization');
@@ -140,7 +213,12 @@ export async function apiFetch(
 
       // Never let a backup backend's 401/403 log out a valid session when primary failed
       if (hasAuthHeader && i > 0 && (response.status === 401 || response.status === 403)) {
-        if (lastBadResponse) return lastBadResponse;
+        if (lastBadResponse) {
+          if (!isHealthyApiResponse(path, lastBadResponse)) {
+            recordBackendFailure();
+          }
+          return lastBadResponse;
+        }
         if (lastError) throw lastError;
       }
 
@@ -154,12 +232,16 @@ export async function apiFetch(
           console.warn(`[API Failover] Backend ${API_BASE_URLS[idx]} returned ${response.status}; switching to backup.`);
           continue;
         }
+        if (isHealthyApiResponse(path, response)) {
+          recordBackendSuccess(idx, targetUrl);
+        } else {
+          recordBackendFailure();
+        }
         return response;
       }
 
       backendCooldownUntil.delete(idx);
-      activeBackendIndex = idx;
-      activeBackendUrl = API_BASE_URLS[idx] || '';
+      recordBackendSuccess(idx, targetUrl);
       return response;
     } catch (err: any) {
       // Respect explicit caller cancellation (do not fail over if user/component aborted)
@@ -175,8 +257,12 @@ export async function apiFetch(
   }
 
   if (lastBadResponse) {
+    if (!isHealthyApiResponse(path, lastBadResponse)) {
+      recordBackendFailure();
+    }
     return lastBadResponse;
   }
+  recordBackendFailure();
   throw lastError || new Error(`All configured API backends failed for ${path}`);
 }
 

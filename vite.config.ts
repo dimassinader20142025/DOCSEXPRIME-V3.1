@@ -62,16 +62,20 @@ export default defineConfig(() => {
           skipWaiting: true,
           runtimeCaching: [
             {
+              // Public article catalogue only. Private routes (/api/auth, /api/questions,
+              // /api/export, /api/sql) must never reach the Cache API.
               urlPattern: ({ url }) => url.pathname === '/api/articles',
               handler: 'StaleWhileRevalidate',
+              method: 'GET',
               options: {
-                cacheName: 'docsexprime-public-articles-cache',
+                cacheName: 'docsexprime-public-articles',
                 expiration: {
-                  maxEntries: 30,
+                  maxEntries: 2,
                   maxAgeSeconds: 60 * 60 * 24 * 7, // 7 days
+                  purgeOnQuotaError: true,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
