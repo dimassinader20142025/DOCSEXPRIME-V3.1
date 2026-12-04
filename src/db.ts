@@ -108,9 +108,32 @@ const PG_SCHEMA_SQL = `
     updated_at    TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS users (
+    id                 SERIAL PRIMARY KEY,
+    uid                TEXT NOT NULL UNIQUE,
+    email              TEXT NOT NULL,
+    display_name       TEXT,
+    preferred_language TEXT NOT NULL DEFAULT 'fr',
+    created_at         TIMESTAMP NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMP NOT NULL DEFAULT now()
+  );
+
+  CREATE TABLE IF NOT EXISTS clinical_journal_entries (
+    id         SERIAL PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title      TEXT NOT NULL,
+    content    TEXT NOT NULL,
+    category   TEXT NOT NULL DEFAULT 'personal',
+    language   TEXT NOT NULL DEFAULT 'fr',
+    mood_score INTEGER,
+    created_at TIMESTAMP NOT NULL DEFAULT now(),
+    updated_at TIMESTAMP NOT NULL DEFAULT now()
+  );
+
   CREATE INDEX IF NOT EXISTS idx_questions_created ON questions(created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_articles_rubric   ON articles(rubric_id);
   CREATE INDEX IF NOT EXISTS idx_articles_created  ON articles(created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_journal_user      ON clinical_journal_entries(user_id);
 `;
 
 let legacyImportDone = false;
