@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useSyncExternalStore } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -20,7 +20,12 @@ import {
   HardDrive,
 } from 'lucide-react';
 import { Language } from '../types';
-import { apiFetch, getApiBaseUrls, getActiveBackendInfo } from '../utils/api';
+import {
+  apiFetch,
+  getActiveBackendInfo,
+  getApiBaseUrls,
+  subscribeToActiveBackend,
+} from '../utils/api';
 import MarkdownMessage from './MarkdownMessage';
 
 interface StackAdminAgentProps {
@@ -105,6 +110,92 @@ export default function StackAdminAgent({
   };
 
   const clientBackends = getApiBaseUrls();
+  const activeBackend = useSyncExternalStore(subscribeToActiveBackend, getActiveBackendInfo);
+
+  const activeBackendBadge = (() => {
+    if (!activeBackend.url) {
+      if (!activeBackend.reachable) {
+        return {
+          label:
+            language === 'fr'
+              ? 'Backend : injoignable'
+              : language === 'ar'
+              ? 'الخادم: غير متاح'
+              : 'Backend: unreachable',
+          className: 'bg-rose-50 border-rose-200 text-rose-700',
+          dotClassName: 'bg-rose-500',
+          title:
+            language === 'fr'
+              ? 'Tous les backends configurés ont échoué.'
+              : 'Every configured backend failed.',
+        };
+      }
+      return {
+        label:
+          language === 'fr'
+            ? 'Backend : en attente'
+            : language === 'ar'
+            ? 'الخادم: في الانتظار'
+            : 'Backend: pending',
+        className: 'bg-slate-50 border-slate-200 text-slate-500',
+        dotClassName: 'bg-slate-400',
+        title:
+          language === 'fr'
+            ? "Aucune requête API terminée depuis l'ouverture de la console."
+            : 'No API request has completed since the console opened.',
+      };
+    }
+
+    let host = activeBackend.url;
+    try {
+      host = new URL(activeBackend.url).hostname;
+    } catch {}
+    const platform = host.includes('onrender.com')
+      ? 'Render'
+      : host.includes('run.app')
+      ? 'Cloud Run'
+      : host;
+
+    const role =
+      activeBackend.index === 0
+        ? language === 'fr'
+          ? 'primaire'
+          : language === 'ar'
+          ? 'أساسي'
+          : 'primary'
+        : language === 'fr'
+        ? 'secours'
+        : language === 'ar'
+        ? 'احتياطي'
+        : 'failover';
+
+    const state = activeBackend.reachable
+      ? ''
+      : language === 'fr'
+      ? ' — injoignable'
+      : language === 'ar'
+      ? ' — غير متاح'
+      : ' — unreachable';
+
+    return {
+      label: `${platform} (${role})${state}`,
+      className: !activeBackend.reachable
+        ? 'bg-rose-50 border-rose-200 text-rose-700'
+        : activeBackend.index === 0
+        ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+        : 'bg-amber-50 border-amber-200 text-amber-700',
+      dotClassName: !activeBackend.reachable
+        ? 'bg-rose-500'
+        : activeBackend.index === 0
+        ? 'bg-emerald-500'
+        : 'bg-amber-500',
+      title: `${activeBackend.url}${
+        activeBackend.updatedAt
+          ? ` · ${new Date(activeBackend.updatedAt).toLocaleTimeString()}`
+          : ''
+      }`,
+    };
+  })();
 
   const runDiagnostics = async (includeAiProbe = false) => {
     setIsScanning(true);
@@ -220,25 +311,14 @@ export default function StackAdminAgent({
       {/* Header & Actions */}
       <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-              <Activity size={18} className="text-indigo-600" />
-              {language === 'fr'
-                ? 'Console Ops & Diagnostic Stack IA'
-                : language === 'ar'
-                ? 'وحدة تشخيص البنية التحتية بالذكاء الاصطناعي'
-                : 'Stack Ops & AI Diagnostics'}
-            </h3>
-            {(() => {
-              const active = getActiveBackendInfo();
-              return (
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                  <span>{active.label}</span>
-                </span>
-              );
-            })()}
-          </div>
+          <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+            <Activity size={18} className="text-indigo-600" />
+            {language === 'fr'
+              ? 'Console Ops & Diagnostic Stack IA'
+              : language === 'ar'
+              ? 'وحدة تشخيص البنية التحتية بالذكاء الاصطناعي'
+              : 'Stack Ops & AI Diagnostics'}
+          </h3>
           <p className="text-xs text-slate-500">
             {language === 'fr'
               ? 'Vérifie en direct Cloudflare Pages, Render, Cloud Run, CORS, base SQLite et propose les correctifs exacts (sans exposer vos secrets).'
@@ -249,6 +329,14 @@ export default function StackAdminAgent({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold ${activeBackendBadge.className}`}
+            title={activeBackendBadge.title}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${activeBackendBadge.dotClassName}`} />
+            {activeBackendBadge.label}
+          </span>
+
           <button
             type="button"
             disabled={isScanning}

@@ -20,6 +20,11 @@ if (typeof window !== 'undefined') {
   };
 }
 
+// Older service worker versions cached /api/questions (private Q&A); drop that cache on upgrade.
+if ('caches' in window) {
+  void caches.delete('docsexprime-api-cache').catch(() => {});
+}
+
 registerSW({ immediate: true });
 
 createRoot(document.getElementById('root')!).render(
