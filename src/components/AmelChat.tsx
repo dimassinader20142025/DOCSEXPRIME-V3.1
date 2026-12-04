@@ -80,25 +80,32 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
-  const sendMessage = async (textToSend: string) => {
+  const sendMessage = async (
+    textToSend: string,
+    options?: { replaceErrorId?: string; baseMessages?: ChatMessage[] }
+  ) => {
     if (!textToSend.trim() || isLoading) return;
 
     const userMessageText = textToSend.trim();
     const localCrisis = detectCrisisProtocol(userMessageText);
-    setInputValue('');
+    const snapshot = options?.baseMessages ?? messages;
 
-    const userMsg: ChatMessage = {
-      id: Date.now().toString(),
-      sender: 'user',
-      text: userMessageText,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    };
-
-    setMessages(prev => [...prev, userMsg]);
+    if (options?.replaceErrorId) {
+      setMessages(prev => prev.filter(m => m.id !== options.replaceErrorId));
+    } else {
+      setInputValue('');
+      const userMsg: ChatMessage = {
+        id: Date.now().toString(),
+        sender: 'user',
+        text: userMessageText,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      };
+      setMessages(prev => [...prev, userMsg]);
+    }
     setIsLoading(true);
 
     try {
-      const historyPayload = messages
+      const historyPayload = snapshot
         .filter((m) => m.id !== 'welcome' && !m.isError)
         .map((m) => ({
           role: m.sender === 'user' ? 'user' : 'model',
@@ -121,7 +128,7 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
         },
         2,
         900,
-        35_000
+        25_000
       );
 
       const resolvedCrisis = data?.crisisProtocol?.triggered
@@ -460,12 +467,18 @@ export default function AmelChat({ language, onOpenDirectory }: AmelChatProps) {
                         disabled={isLoading}
                         onClick={() => {
                           const idx = messages.findIndex((m) => m.id === message.id);
-                          const prevUserMsg = idx > 0
-                            ? [...messages.slice(0, idx)].reverse().find((m) => m.sender === 'user')
-                            : undefined;
-                          if (prevUserMsg?.text) {
-                            setMessages((prev) => prev.filter((m) => m.id !== message.id));
-                            void sendMessage(prevUserMsg.text);
+                          let prevUserIdx = -1;
+                          for (let k = idx - 1; k >= 0; k--) {
+                            if (messages[k].sender === 'user') {
+                              prevUserIdx = k;
+                              break;
+                            }
+                          }
+                          if (prevUserIdx !== -1 && messages[prevUserIdx]?.text) {
+                            void sendMessage(messages[prevUserIdx].text, {
+                              replaceErrorId: message.id,
+                              baseMessages: messages.slice(0, prevUserIdx),
+                            });
                           }
                         }}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white hover:bg-rose-100 text-rose-700 border border-rose-200 transition-colors cursor-pointer disabled:opacity-50"

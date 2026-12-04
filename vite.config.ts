@@ -62,15 +62,12 @@ export default defineConfig(() => {
           skipWaiting: true,
           runtimeCaching: [
             {
-              urlPattern: ({ url }) =>
-                url.pathname.startsWith('/api/articles') ||
-                url.pathname.startsWith('/api/questions'),
-              handler: 'NetworkFirst',
+              urlPattern: ({ url }) => url.pathname === '/api/articles',
+              handler: 'StaleWhileRevalidate',
               options: {
-                cacheName: 'docsexprime-api-cache',
-                networkTimeoutSeconds: 4,
+                cacheName: 'docsexprime-public-articles-cache',
                 expiration: {
-                  maxEntries: 60,
+                  maxEntries: 30,
                   maxAgeSeconds: 60 * 60 * 24 * 7, // 7 days
                 },
                 cacheableResponse: {

@@ -12,9 +12,15 @@ import {
   Globe,
   Database,
   Cpu,
+  Terminal,
+  Copy,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  HardDrive,
 } from 'lucide-react';
 import { Language } from '../types';
-import { apiFetch, getApiBaseUrls } from '../utils/api';
+import { apiFetch, getApiBaseUrls, getActiveBackendInfo } from '../utils/api';
 import MarkdownMessage from './MarkdownMessage';
 
 interface StackAdminAgentProps {
@@ -63,6 +69,7 @@ interface DiagnosticsReport {
     sessionSecretSource?: 'env' | 'derived_from_passcode' | 'ephemeral';
     mapsKeyConfigured: boolean;
     allowedOrigins: string[];
+    hfSpaceConfigured?: boolean;
   };
   aiProbe: {
     tested: boolean;
@@ -88,6 +95,14 @@ export default function StackAdminAgent({
   const [aiAnalysis, setAiAnalysis] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [showHfGuide, setShowHfGuide] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
+
+  const copyToClipboard = (text: string, id: string) => {
+    navigator.clipboard?.writeText(text);
+    setCopiedCmd(id);
+    setTimeout(() => setCopiedCmd(null), 2500);
+  };
 
   const clientBackends = getApiBaseUrls();
 
@@ -182,17 +197,20 @@ export default function StackAdminAgent({
     language === 'fr'
       ? [
           'Analyse les alertes détectées et donne-moi les actions exactes à exécuter.',
+          'Comment déployer et synchroniser gratuitement sur Hugging Face Spaces (Docker) ?',
           'Vérifie si la bascule Render -> Cloud Run et Cloudflare Pages est fiable.',
           'Quels secrets GitHub Actions configurer pour synchroniser tous les serveurs ?',
         ]
       : language === 'ar'
       ? [
           'حلّل التنبيهات المكتشفة وقدّم خطوات الإصلاح الدقيقة.',
-          'تحقّق من موثوقية التحويل التلقائي بين Render و Cloud Run.',
+          'كيفية نشر ومزامنة التطبيق مجاناً على Hugging Face Spaces (Docker)؟',
+          'تحقّq من موثوقية التحويل التلقائي بين Render و Cloud Run.',
           'ما هي الأسرار المطلوبة في GitHub Actions لمزامنة جميع الخوادم؟',
         ]
       : [
           'Analyze detected warnings and provide exact remediation steps.',
+          'How to deploy and sync for free on Hugging Face Spaces (Docker)?',
           'Verify whether Render to Cloud Run failover and Cloudflare Pages CORS are healthy.',
           'Which GitHub Actions secrets should I set for multi-server deployment sync?',
         ];
@@ -202,14 +220,25 @@ export default function StackAdminAgent({
       {/* Header & Actions */}
       <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div className="space-y-1">
-          <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-            <Activity size={18} className="text-indigo-600" />
-            {language === 'fr'
-              ? 'Console Ops & Diagnostic Stack IA'
-              : language === 'ar'
-              ? 'وحدة تشخيص البنية التحتية بالذكاء الاصطناعي'
-              : 'Stack Ops & AI Diagnostics'}
-          </h3>
+          <div className="flex items-center gap-2">
+            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Activity size={18} className="text-indigo-600" />
+              {language === 'fr'
+                ? 'Console Ops & Diagnostic Stack IA'
+                : language === 'ar'
+                ? 'وحدة تشخيص البنية التحتية بالذكاء الاصطناعي'
+                : 'Stack Ops & AI Diagnostics'}
+            </h3>
+            {(() => {
+              const active = getActiveBackendInfo();
+              return (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                  <span>{active.label}</span>
+                </span>
+              );
+            })()}
+          </div>
           <p className="text-xs text-slate-500">
             {language === 'fr'
               ? 'Vérifie en direct Cloudflare Pages, Render, Cloud Run, CORS, base SQLite et propose les correctifs exacts (sans exposer vos secrets).'
@@ -411,6 +440,18 @@ export default function StackAdminAgent({
                       : 'Aléatoire local'}
                   </span>
                 </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Hugging Face Space (Docker)</span>
+                  <span
+                    className={
+                      report.runtime.hfSpaceConfigured
+                        ? 'text-emerald-700 font-semibold'
+                        : 'text-slate-500 font-medium'
+                    }
+                  >
+                    {report.runtime.hfSpaceConfigured ? 'Actif & Sondé' : 'À configurer'}
+                  </span>
+                </div>
                 {report.aiProbe.tested && (
                   <div className="pt-2 border-t border-slate-100">
                     <span className="text-slate-400 block text-[10px]">Test direct Gemini</span>
@@ -584,7 +625,87 @@ export default function StackAdminAgent({
             <li>
               <strong>Cloud Run</strong> : secrets <code>GCP_SA_KEY</code> &amp; <code>GCP_PROJECT_ID</code>.
             </li>
+            <li>
+              <strong>Hugging Face Spaces (Docker)</strong> : secrets <code>HF_TOKEN</code> &amp; <code>HF_SPACE_REPO</code> (optionnel : <code>HF_SPACE_URL</code>).
+            </li>
           </ul>
+        </div>
+
+        {/* Hugging Face Spaces Docker Guide */}
+        <div className="bg-gradient-to-r from-amber-50/70 to-indigo-50/70 border border-amber-200/80 rounded-xl p-4 text-xs space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Server size={16} className="text-amber-600 shrink-0" />
+              <div>
+                <h5 className="font-bold text-slate-900">
+                  Hébergement Gratuit Hugging Face Spaces (Docker - 2 vCPU / 16 Go RAM)
+                </h5>
+                <p className="text-[11px] text-slate-500">
+                  100% gratuit, sans carte bancaire requise, HTTPS automatique et 16 Go de mémoire vive.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowHfGuide(!showHfGuide)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-800 font-semibold text-[11px] hover:bg-amber-100/60 cursor-pointer transition-colors"
+            >
+              <span>{showHfGuide ? 'Masquer le guide' : 'Voir le guide pas à pas'}</span>
+              {showHfGuide ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          </div>
+
+          {showHfGuide && (
+            <div className="space-y-3 pt-2 border-t border-amber-200/60 text-slate-700 animate-fade-in text-[11px]">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                <div className="bg-white/80 p-2.5 rounded-lg border border-amber-200/50">
+                  <span className="font-bold text-slate-900 block">1. Créer le Space sur Hugging Face</span>
+                  <p className="text-slate-500 mt-0.5">
+                    Sur <a href="https://huggingface.co/new-space" target="_blank" rel="noreferrer" className="text-indigo-600 underline">huggingface.co/new-space</a> : choisissez le nom (ex: <code>docsexprime-v4</code>), SDK <strong>Docker (Blank)</strong>, gratuit (2 vCPU, 16 Go RAM).
+                  </p>
+                </div>
+                <div className="bg-white/80 p-2.5 rounded-lg border border-amber-200/50">
+                  <span className="font-bold text-slate-900 block">2. Configurer les Secrets</span>
+                  <p className="text-slate-500 mt-0.5">
+                    Dans votre Space &gt; <strong>Settings &gt; Variables and secrets</strong> : ajoutez <code>GEMINI_API_KEY</code>, <code>SESSION_SECRET</code>, <code>CLINICIAN_PASSCODE</code> et <code>ALLOWED_ORIGINS</code>.
+                  </p>
+                </div>
+                <div className="bg-white/80 p-2.5 rounded-lg border border-amber-200/50">
+                  <span className="font-bold text-slate-900 block">3. Redondance Frontend</span>
+                  <p className="text-slate-500 mt-0.5">
+                    Renseignez l'URL publique de votre Space (ex: <code>https://pseudo-docsexprime-v4.hf.space</code>) dans Cloudflare Pages via <code>VITE_API_HF_URL</code>.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <span className="font-bold text-slate-900 flex items-center gap-1.5">
+                  <Terminal size={13} className="text-slate-700" />
+                  Synchronisation manuelle directe (ou via GitHub Actions avec HF_TOKEN) :
+                </span>
+                <div className="bg-slate-900 text-slate-100 p-2.5 rounded-lg font-mono text-[11px] flex items-center justify-between gap-2 overflow-x-auto">
+                  <code>git remote add hf https://huggingface.co/spaces/VOTRE_PSEUDO/NOM_DU_SPACE && git push hf main</code>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      copyToClipboard(
+                        'git remote add hf https://huggingface.co/spaces/VOTRE_PSEUDO/NOM_DU_SPACE && git push hf main',
+                        'hf-git-cmd'
+                      )
+                    }
+                    className="shrink-0 p-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded cursor-pointer"
+                    title="Copier la commande"
+                  >
+                    {copiedCmd === 'hf-git-cmd' ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-[10px] text-slate-500">
+                Le fichier <code>Dockerfile</code> et le header <code>README.md</code> sont déjà configurés pour Hugging Face Spaces (utilisateur non-root 1000, port 7860 et stockage persistant SQLite).
+              </p>
+            </div>
+          )}
         </div>
       </div>
     </div>

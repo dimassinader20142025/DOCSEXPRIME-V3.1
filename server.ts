@@ -45,6 +45,29 @@ function getGenAI(timeoutMs = 35000) {
   });
 }
 
+// Per-key, per-model cooldown cache when a model hits daily free-tier quota exhaustion
+// Prevents wasting latency & rate limits hammering an exhausted model on every message
+const geminiModelQuotaCooldown = new Map<string, number>();
+
+function getGeminiCooldownKey(model: string): string {
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
+  const keyHash = createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
+  return `${keyHash}:${model}`;
+}
+
+function isGeminiModelCoolingDown(model: string): boolean {
+  const until = geminiModelQuotaCooldown.get(getGeminiCooldownKey(model)) ?? 0;
+  if (until <= Date.now()) {
+    geminiModelQuotaCooldown.delete(getGeminiCooldownKey(model));
+    return false;
+  }
+  return true;
+}
+
+function markGeminiModelCooldown(model: string, durationMs = 10 * 60 * 1000) {
+  geminiModelQuotaCooldown.set(getGeminiCooldownKey(model), Date.now() + durationMs);
+}
+
 const app = express();
 app.use(express.json());
 
@@ -832,7 +855,7 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
     };
 
     if (includeAiProbe) {
-      const ai = getGenAI(9000);
+      const ai = getGenAI(10000);
       if (!ai) {
         aiProbe = {
           tested: true,
@@ -843,33 +866,60 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
         };
       } else {
         const t0 = Date.now();
-        try {
-          const probeRes = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: 'OK',
-            config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
-          });
-          aiProbe = {
-            tested: true,
-            status: probeRes.text?.trim() ? 'ok' : 'empty',
-            httpStatus: 200,
-            latencyMs: Date.now() - t0,
-            detail: probeRes.text?.trim() ? 'Gemini répond normalement.' : 'Réponse vide reçue.',
-          };
-        } catch (err: any) {
-          const mapped = isNonRetryableGeminiError(err);
-          const errStatus = Number(err?.status || err?.statusCode || mapped?.status || 503);
+        const probeModels: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
+          { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+          { model: 'gemini-3.1-flash-lite' },
+        ];
+        let probeErr: any = null;
+        let activeModel = 'gemini-4-hydrogen';
+        for (const candidate of probeModels) {
+          if (isGeminiModelCoolingDown(candidate.model)) {
+            continue;
+          }
+          try {
+            activeModel = candidate.model;
+            const probeRes = await ai.models.generateContent({
+              model: candidate.model,
+              contents: 'OK',
+              config: candidate.thinkingLevel
+                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
+                : undefined,
+            });
+            aiProbe = {
+              tested: true,
+              status: probeRes.text?.trim() ? 'ok' : 'empty',
+              httpStatus: 200,
+              latencyMs: Date.now() - t0,
+              detail: probeRes.text?.trim()
+                ? `Gemini (${candidate.model}) répond normalement.`
+                : 'Réponse vide reçue.',
+            };
+            probeErr = null;
+            break;
+          } catch (err: any) {
+            probeErr = err;
+            const mapped = isNonRetryableGeminiError(err);
+            if (mapped?.code === 'DAILY_QUOTA_EXCEEDED') {
+              markGeminiModelCooldown(candidate.model);
+            }
+            if (mapped?.code === 'INVALID_API_KEY') break;
+          }
+        }
+
+        if (probeErr) {
+          const mapped = isNonRetryableGeminiError(probeErr);
+          const errStatus = Number(probeErr?.status || probeErr?.statusCode || mapped?.status || 503);
           aiProbe = {
             tested: true,
             status:
               mapped?.code === 'INVALID_API_KEY'
                 ? 'invalid_key'
-                : mapped?.code === 'RATE_LIMIT'
+                : mapped?.code === 'DAILY_QUOTA_EXCEEDED' || mapped?.code === 'RATE_LIMIT'
                 ? 'rate_limit'
                 : 'overloaded',
             httpStatus: errStatus,
             latencyMs: Date.now() - t0,
-            detail: String(err?.message || 'Erreur Gemini').slice(0, 160),
+            detail: `[${activeModel}] ${String(probeErr?.message || 'Erreur Gemini').slice(0, 140)}`,
           };
         }
       }
@@ -986,7 +1036,7 @@ app.post('/api/admin/diagnostics/analyze', requireClinicianAuth, async (req, res
       ? question.trim().slice(0, 1500)
       : 'Analyse ce rapport de stack technique et donne les actions prioritaires.';
 
-  const ai = getGenAI(15000);
+  const ai = getGenAI(18000);
   if (!ai) {
     return res.status(500).json({
       error: getLocalizedAdvisorError(language, 'missing_key'),
@@ -1021,52 +1071,12 @@ Architecture context:
 
   const promptContent = `Diagnostic snapshot:\n${safeSnapshot}\n\nAdmin request:\n${cleanQuestion}`;
 
-  const modelAttempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; backoffMs: number }> = [
-    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 500 },
-    { model: 'gemini-3.1-flash-lite', backoffMs: 0 },
-  ];
-
-  let lastError: any = null;
-  for (let i = 0; i < modelAttempts.length; i++) {
-    const { model, thinkingLevel, backoffMs } = modelAttempts[i];
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: promptContent,
-        config: thinkingLevel
-          ? { systemInstruction: opsInstruction, thinkingConfig: { thinkingLevel } }
-          : { systemInstruction: opsInstruction },
-      });
-      const text = response.text?.trim();
-      if (!text) throw new Error('Empty AI analysis response');
-      return res.json({ analysis: text });
-    } catch (err: any) {
-      lastError = err;
-      const mapped = isNonRetryableGeminiError(err);
-      if (mapped?.code === 'INVALID_API_KEY') break;
-      if (backoffMs > 0 && i < modelAttempts.length - 1) {
-        await new Promise((r) => setTimeout(r, backoffMs));
-      }
-    }
+  const result = await generateTextWithModelFallback(ai, promptContent, opsInstruction);
+  if (result.text) {
+    return res.json({ analysis: result.text });
   }
 
-  const mapped = isNonRetryableGeminiError(lastError);
-  if (mapped?.code === 'INVALID_API_KEY') {
-    return res.status(401).json({
-      error: getLocalizedAdvisorError(language, 'invalid_key'),
-      code: 'INVALID_API_KEY',
-    });
-  }
-  if (mapped?.code === 'RATE_LIMIT') {
-    return res.status(429).json({
-      error: getLocalizedAdvisorError(language, 'rate_limit'),
-      code: 'RATE_LIMIT',
-    });
-  }
-  return res.status(503).json({
-    error: getLocalizedAdvisorError(language, 'overloaded'),
-    code: 'UPSTREAM_ERROR',
-  });
+  return sendGeminiAdvisorError(res, language, result.lastError);
 });
 
 // ─── Routes API Journal Personnel (Cloud SQL + Firebase Auth) ────────────────
@@ -1146,7 +1156,7 @@ app.delete('/api/sql/journal/:id', requireAuth, async (req: AuthRequest, res) =>
 
 function getLocalizedAdvisorError(
   language: string,
-  kind: 'missing_key' | 'invalid_key' | 'rate_limit' | 'overloaded' | 'upstream'
+  kind: 'missing_key' | 'invalid_key' | 'daily_quota' | 'rate_limit' | 'overloaded' | 'upstream'
 ): string {
   const lang = language === 'ar' ? 'ar' : language === 'en' ? 'en' : 'fr';
   const messages = {
@@ -1159,6 +1169,11 @@ function getLocalizedAdvisorError(
       fr: "La clé GEMINI_API_KEY configurée a été refusée par le service Gemini (clé invalide ou permissions insuffisantes). Veuillez vérifier ou mettre à jour votre clé dans Settings > Secrets.",
       ar: "تم رفض مفتاح GEMINI_API_KEY من طرف خدمة Gemini (مفتاح غير صالح أو بدون صلاحيات). يرجى التحقق من المفتاح أو تحديثه في Settings > Secrets.",
       en: "The configured GEMINI_API_KEY was rejected by Gemini (invalid key or insufficient permissions). Please verify or update your key in Settings > Secrets."
+    },
+    daily_quota: {
+      fr: "Le quota journalier gratuit du modèle Gemini est atteint pour aujourd'hui. Veuillez réessayer plus tard ou associer une clé API avec facturation activée dans Settings > Secrets.",
+      ar: "تم بلوغ الحد اليومي المجاني لخدمة Gemini لهذا اليوم. يرجى المحاولة لاحقاً أو ربط مفتاح API مفعّل بالفوترة في Settings > Secrets.",
+      en: "The free-tier daily quota for Gemini has been reached. Please try again later or select a billing-enabled API key in Settings > Secrets."
     },
     rate_limit: {
       fr: "Amel reçoit actuellement trop de demandes simultanées. Veuillez patienter quelques secondes avant de renvoyer votre question.",
@@ -1179,7 +1194,9 @@ function getLocalizedAdvisorError(
   return messages[kind][lang];
 }
 
-function isNonRetryableGeminiError(err: any): { status: number; code: 'INVALID_API_KEY' | 'RATE_LIMIT' | 'BAD_REQUEST' } | null {
+function isNonRetryableGeminiError(
+  err: any
+): { status: number; code: 'INVALID_API_KEY' | 'DAILY_QUOTA_EXCEEDED' | 'RATE_LIMIT' | 'BAD_REQUEST' } | null {
   const status = Number(err?.status || err?.statusCode || err?.code || 0);
   const msg = String(err?.message || '').toUpperCase();
 
@@ -1193,12 +1210,160 @@ function isNonRetryableGeminiError(err: any): { status: number; code: 'INVALID_A
     return { status: 403, code: 'INVALID_API_KEY' };
   }
   if (status === 429 || msg.includes('RESOURCE_EXHAUSTED') || msg.includes('QUOTA')) {
-    return { status: 429, code: 'RATE_LIMIT' };
+    const isDailyQuota =
+      msg.includes('GENERATEREQUESTSPERDAY') ||
+      msg.includes('PERDAY') ||
+      msg.includes('PER DAY') ||
+      msg.includes('LIMIT: 20') ||
+      msg.includes('QUOTAVALUE":"20');
+    return {
+      status: 429,
+      code: isDailyQuota ? 'DAILY_QUOTA_EXCEEDED' : 'RATE_LIMIT',
+    };
   }
   if (status === 400 || status === 404 || msg.includes('NOT_FOUND') || msg.includes('INVALID_ARGUMENT')) {
     return { status: status || 400, code: 'BAD_REQUEST' };
   }
   return null;
+}
+
+async function generateTextWithModelFallback(
+  ai: GoogleGenAI,
+  contents: any,
+  systemInstruction: string
+): Promise<{ text: string | null; modelUsed: string | null; lastError: any }> {
+  const attemptPlan: Array<{ model: string; thinkingLevel?: ThinkingLevel; backoffMs: number }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 350 },
+    { model: 'gemini-3.1-flash-lite', backoffMs: 650 },
+    { model: 'gemini-3.1-flash-lite', backoffMs: 0 },
+  ];
+
+  let lastError: any = null;
+  let lastDailyQuotaError: any = null;
+  let ranAnyAttempt = false;
+
+  for (let i = 0; i < attemptPlan.length; i++) {
+    const { model, thinkingLevel, backoffMs } = attemptPlan[i];
+    if (isGeminiModelCoolingDown(model)) {
+      continue;
+    }
+
+    ranAnyAttempt = true;
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents,
+        config: thinkingLevel
+          ? {
+              systemInstruction,
+              thinkingConfig: { thinkingLevel },
+            }
+          : {
+              systemInstruction,
+            },
+      });
+      const text = response.text?.trim();
+      if (!text) {
+        throw new Error(`Empty response from ${model}`);
+      }
+      return { text, modelUsed: model, lastError: null };
+    } catch (err: any) {
+      lastError = err;
+      const mapped = isNonRetryableGeminiError(err);
+
+      if (mapped?.code === 'INVALID_API_KEY') {
+        break;
+      }
+
+      if (mapped?.code === 'DAILY_QUOTA_EXCEEDED') {
+        lastDailyQuotaError = err;
+        markGeminiModelCooldown(model);
+        // Skip remaining retries on the exact same quota-exhausted model
+        while (i + 1 < attemptPlan.length && attemptPlan[i + 1].model === model) {
+          i++;
+        }
+        continue;
+      }
+
+      if (mapped?.code === 'RATE_LIMIT') {
+        // Jump straight to alternate model if available; brief pause only before a retry of same model
+        if (i + 1 < attemptPlan.length && attemptPlan[i + 1].model !== model) {
+          continue;
+        }
+      }
+
+      if (backoffMs > 0 && i < attemptPlan.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      }
+    }
+  }
+
+  // If every model is currently in daily quota cooldown, probe flash-lite once to verify reset status
+  if (!ranAnyAttempt) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.1-flash-lite',
+        contents,
+        config: { systemInstruction },
+      });
+      const text = response.text?.trim();
+      if (text) {
+        geminiModelQuotaCooldown.delete(getGeminiCooldownKey('gemini-3.1-flash-lite'));
+        return { text, modelUsed: 'gemini-3.1-flash-lite', lastError: null };
+      }
+    } catch (err: any) {
+      lastError = err;
+    }
+  }
+
+  return {
+    text: null,
+    modelUsed: null,
+    lastError: lastError || lastDailyQuotaError,
+  };
+}
+
+function sendGeminiAdvisorError(res: express.Response, language: string, err: any) {
+  const mapped = isNonRetryableGeminiError(err);
+  const errStatus = Number(err?.status || err?.statusCode || 0);
+  const errMsg = String(err?.message || '');
+  console.warn('Amel Gemini API notice:', errStatus, errMsg.slice(0, 200));
+
+  if (mapped?.code === 'INVALID_API_KEY') {
+    return res.status(401).json({
+      error: getLocalizedAdvisorError(language, 'invalid_key'),
+      code: 'INVALID_API_KEY',
+    });
+  }
+  if (mapped?.code === 'DAILY_QUOTA_EXCEEDED') {
+    return res.status(429).json({
+      error: getLocalizedAdvisorError(language, 'daily_quota'),
+      code: 'DAILY_QUOTA_EXCEEDED',
+    });
+  }
+  if (mapped?.code === 'RATE_LIMIT') {
+    return res.status(429).json({
+      error: getLocalizedAdvisorError(language, 'rate_limit'),
+      code: 'RATE_LIMIT',
+    });
+  }
+  if (
+    errStatus === 503 ||
+    errStatus === 504 ||
+    errMsg.toUpperCase().includes('UNAVAILABLE') ||
+    errMsg.toUpperCase().includes('DEADLINE_EXCEEDED') ||
+    errMsg.toUpperCase().includes('TIMEOUT') ||
+    errMsg.toUpperCase().includes('ABORT')
+  ) {
+    return res.status(503).json({
+      error: getLocalizedAdvisorError(language, 'overloaded'),
+      code: 'UPSTREAM_ERROR',
+    });
+  }
+  return res.status(500).json({
+    error: getLocalizedAdvisorError(language, 'upstream'),
+    code: 'UPSTREAM_ERROR',
+  });
 }
 
 // API Route: Call Gemini as Virtual Sexologist Advisor "Amel"
@@ -1209,10 +1374,11 @@ app.post('/api/amel-advisor', async (req, res) => {
     return res.status(400).json({ error: 'Prompt is required', code: 'EMPTY_PROMPT' });
   }
 
-  const crisis = detectCrisisProtocol(prompt);
+  const cleanPrompt = prompt.trim().slice(0, 3000);
+  const crisis = detectCrisisProtocol(cleanPrompt);
   const lang: 'fr' | 'ar' | 'en' = language === 'ar' ? 'ar' : language === 'en' ? 'en' : 'fr';
 
-  const ai = getGenAI(15000);
+  const ai = getGenAI(18000);
   if (!ai) {
     if (crisis.triggered && crisis.category) {
       return res.json({
@@ -1260,112 +1426,45 @@ Tunisia-specific public health & legal context (cite only when relevant to the u
 - Emergency care reminder: for urgent symptoms (severe pelvic pain, heavy bleeding, suspected STI symptoms, unprotected high-risk HIV exposure within 48h for PEP/TPE, or persistent sexual pain/dysfunction), include a brief, caring recommendation to consult a physician, gynecologist, urologist, sexologist, or ONFP center.${crisisDirective}`;
 
     // Sanitize conversation contents so it strictly starts with 'user' and alternates roles
+    const rawHistory = Array.isArray(history) ? history.slice(-16) : [];
     const validContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
 
-    for (const h of Array.isArray(history) ? history : []) {
+    for (const h of rawHistory) {
       const role: 'user' | 'model' = (h?.role === 'assistant' || h?.role === 'model') ? 'model' : 'user';
       if (typeof h?.text !== 'string' || !h.text.trim()) continue;
+      const cleanText = h.text.trim().slice(0, 2000);
       if (validContents.length === 0 && role === 'model') continue;
-      if (validContents.length > 0 && validContents[validContents.length - 1].role === role) continue;
-      validContents.push({ role, parts: [{ text: h.text.trim() }] });
+      if (validContents.length > 0 && validContents[validContents.length - 1].role === role) {
+        // Keep the latest message for that role so failed earlier turns don't desync user/model pairs
+        validContents[validContents.length - 1] = { role, parts: [{ text: cleanText }] };
+        continue;
+      }
+      validContents.push({ role, parts: [{ text: cleanText }] });
     }
 
     if (validContents.length > 0 && validContents[validContents.length - 1].role === 'user') {
       validContents.pop();
     }
 
-    validContents.push({ role: 'user', parts: [{ text: prompt.trim() }] });
+    validContents.push({ role: 'user', parts: [{ text: cleanPrompt }] });
 
-    let reply = '';
-    let lastError: any = null;
-    const modelAttempts: Array<{ model: string; thinkingLevel?: ThinkingLevel; backoffMs: number }> = [
-      { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 500 },
-      { model: 'gemini-3.1-flash-lite', backoffMs: 600 },
-      { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, backoffMs: 0 },
-    ];
+    const { text: reply, lastError } = await generateTextWithModelFallback(
+      ai,
+      validContents,
+      systemInstruction
+    );
 
-    for (let i = 0; i < modelAttempts.length; i++) {
-      const { model, thinkingLevel, backoffMs } = modelAttempts[i];
-      try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: validContents,
-          config: thinkingLevel
-            ? {
-                systemInstruction,
-                thinkingConfig: { thinkingLevel },
-              }
-            : {
-                systemInstruction,
-              },
-        });
-        reply = response.text || '';
-        if (!reply.trim()) {
-          throw new Error('Empty response from Gemini model');
-        }
-        lastError = null;
-        break;
-      } catch (err: any) {
-        lastError = err;
-        const mapped = isNonRetryableGeminiError(err);
-        // Stop immediately only on invalid API key (still try alternate model on BAD_REQUEST/404)
-        if (mapped?.code === 'INVALID_API_KEY') {
-          break;
-        }
-        if (i === modelAttempts.length - 1) {
-          break;
-        }
-        // On 429 quota/rate limit, skip redundant same-model retries and jump to the alternate model
-        if (mapped?.code === 'RATE_LIMIT') {
-          while (i + 1 < modelAttempts.length && modelAttempts[i + 1].model === model) {
-            i++;
-          }
-          continue;
-        }
-        if (backoffMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, backoffMs));
-        }
-      }
-    }
-
-    if (lastError) {
+    if (!reply) {
       if (crisis.triggered && crisis.category) {
         return res.json({
           reply: buildCrisisFallbackReply(crisis.category, lang),
           crisisProtocol: crisis,
         });
       }
-
-      const mapped = isNonRetryableGeminiError(lastError);
-      const errStatus = Number(lastError?.status || lastError?.statusCode || 0);
-      const errMsg = String(lastError?.message || '');
-      console.warn('Amel Gemini API notice:', errStatus, errMsg.slice(0, 200));
-
-      if (mapped?.code === 'INVALID_API_KEY') {
-        return res.status(401).json({
-          error: getLocalizedAdvisorError(language, 'invalid_key'),
-          code: 'INVALID_API_KEY',
-        });
-      }
-      if (mapped?.code === 'RATE_LIMIT') {
-        return res.status(429).json({
-          error: getLocalizedAdvisorError(language, 'rate_limit'),
-          code: 'RATE_LIMIT',
-        });
-      }
-      if (errStatus === 503 || errStatus === 504 || errMsg.includes('UNAVAILABLE') || errMsg.includes('DEADLINE_EXCEEDED')) {
-        return res.status(503).json({
-          error: getLocalizedAdvisorError(language, 'overloaded'),
-          code: 'UPSTREAM_ERROR',
-        });
-      }
-      return res.status(500).json({
-        error: getLocalizedAdvisorError(language, 'upstream'),
-        code: 'UPSTREAM_ERROR',
-      });
+      return sendGeminiAdvisorError(res, language, lastError);
     }
 
-    res.json({ reply: reply.trim(), crisisProtocol: crisis });
+    res.json({ reply, crisisProtocol: crisis });
   } catch (error: any) {
     console.error('Unexpected /api/amel-advisor error:', error?.message || error);
     if (crisis.triggered && crisis.category) {

@@ -21,6 +21,25 @@ const configuredUrls = Array.from(
 
 const API_BASE_URLS: string[] = configuredUrls.length > 0 ? configuredUrls : [''];
 
+// Active backend state tracking for UI diagnostics / indicators
+let activeBackendIndex = 0;
+let activeBackendUrl = API_BASE_URLS[0] || '';
+
+export function getActiveBackendInfo(): { index: number; url: string; label: string } {
+  const url = activeBackendUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+  const isPrimary = activeBackendIndex === 0;
+  const label = isPrimary
+    ? 'Render (Principal)'
+    : url.includes('run.app')
+    ? 'Cloud Run (Secours)'
+    : `Instance #${activeBackendIndex + 1}`;
+  return {
+    index: activeBackendIndex,
+    url,
+    label,
+  };
+}
+
 // Cooldown tracker so a downed primary does not add latency to every subsequent click
 const FAILOVER_COOLDOWN_MS = 60_000;
 const backendCooldownUntil = new Map<number, number>();
@@ -139,6 +158,8 @@ export async function apiFetch(
       }
 
       backendCooldownUntil.delete(idx);
+      activeBackendIndex = idx;
+      activeBackendUrl = API_BASE_URLS[idx] || '';
       return response;
     } catch (err: any) {
       // Respect explicit caller cancellation (do not fail over if user/component aborted)
@@ -242,7 +263,7 @@ export async function fetchJsonWithRetry<T = any>(
             }
           }
         }
-      } else if (response.status >= 500) {
+      } else if (response.status >= 500 || response.status === 429) {
         const text = await response.text().catch(() => '');
         let parsed: any = null;
         try {
@@ -257,7 +278,8 @@ export async function fetchJsonWithRetry<T = any>(
         if (
           parsed?.code === 'MISSING_API_KEY' ||
           parsed?.code === 'INVALID_API_KEY' ||
-          (parsed?.code === 'UPSTREAM_ERROR' && i >= 1)
+          parsed?.code === 'DAILY_QUOTA_EXCEEDED' ||
+          ((parsed?.code === 'UPSTREAM_ERROR' || parsed?.code === 'RATE_LIMIT') && i >= 1)
         ) {
           throw err;
         }
@@ -279,10 +301,11 @@ export async function fetchJsonWithRetry<T = any>(
     } catch (err: any) {
       if (
         options?.signal?.aborted ||
-        (err?.status && err.status < 500) ||
+        (err?.status && err.status < 500 && err.status !== 429) ||
         err?.code === 'MISSING_API_KEY' ||
         err?.code === 'INVALID_API_KEY' ||
-        (err?.code === 'UPSTREAM_ERROR' && i >= 1)
+        err?.code === 'DAILY_QUOTA_EXCEEDED' ||
+        ((err?.code === 'UPSTREAM_ERROR' || err?.code === 'RATE_LIMIT') && i >= 1)
       ) {
         throw err;
       }

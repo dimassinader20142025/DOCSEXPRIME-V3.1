@@ -127,7 +127,6 @@ jobs:
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::GCP_SA_KEY / GCP_PROJECT_ID absents — déploiement Cloud Run ignoré sur ce workflow."
           fi
 
       - name: Checkout repository
