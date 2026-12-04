@@ -6,10 +6,11 @@ declare global {
   var _postgresPool: Pool | undefined;
 }
 
-// SQL_HOST + SQL_DB_NAME enable the shared PostgreSQL store; without them the app
-// keeps using the local SQLite file (dev machines and hosts without SQL_* set).
+// POSTGRES_URL takes precedence so a host whose SQL_* are injected by a platform
+// (Cloud Run socket) can still be pointed at an external managed PostgreSQL.
+export const postgresUrl = process.env.POSTGRES_URL?.trim() || '';
 export const isPostgresConfigured = Boolean(
-  process.env.SQL_HOST?.trim() && process.env.SQL_DB_NAME?.trim()
+  postgresUrl || (process.env.SQL_HOST?.trim() && process.env.SQL_DB_NAME?.trim())
 );
 
 // Managed providers usually require TLS. Opt-in to avoid breaking hosts where
@@ -19,15 +20,24 @@ const postgresSsl =
 
 export const createPool = () => {
   if (!global._postgresPool) {
-    global._postgresPool = new Pool({
-      host: process.env.SQL_HOST,
-      user: process.env.SQL_USER,
-      password: process.env.SQL_PASSWORD,
-      database: process.env.SQL_DB_NAME,
-      ssl: postgresSsl,
-      max: 10,
-      connectionTimeoutMillis: 15000,
-    });
+    global._postgresPool = new Pool(
+      postgresUrl
+        ? {
+            connectionString: postgresUrl,
+            ssl: { rejectUnauthorized: false },
+            max: 10,
+            connectionTimeoutMillis: 15000,
+          }
+        : {
+            host: process.env.SQL_HOST,
+            user: process.env.SQL_USER,
+            password: process.env.SQL_PASSWORD,
+            database: process.env.SQL_DB_NAME,
+            ssl: postgresSsl,
+            max: 10,
+            connectionTimeoutMillis: 15000,
+          }
+    );
 
     global._postgresPool.on('error', (err) => {
       console.error('Unexpected error on idle SQL pool client:', err);

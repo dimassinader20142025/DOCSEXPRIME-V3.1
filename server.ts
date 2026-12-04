@@ -19,6 +19,7 @@ import {
   DBArticle,
 } from './src/db.js';
 import { articles as staticArticles } from './src/data/articles.js';
+import { migrateLegacyCloudSql } from './src/db/cloudSqlMigrate.js';
 import { detectCrisisProtocol, buildCrisisFallbackReply } from './src/utils/crisisProtocol.js';
 import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
 import {
@@ -1708,6 +1709,7 @@ async function startServer() {
     }
 
     await initDataStore();
+    await migrateLegacyCloudSql();
     await seedDatabase();
 
     const server = app.listen(PORT, '0.0.0.0', () => {
