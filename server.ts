@@ -400,6 +400,36 @@ app.get(['/api/health', '/health'], (_req, res) => {
   });
 });
 
+// ─── Pont Neon (interne) ─────────────────────────────────────────────────────
+// Le service Render détient le DSN Neon ; Cloud Run le récupère au démarrage.
+// Le pont n'existe que si DX_BRIDGE_TOKEN est défini (Render uniquement).
+
+function buildDsnFromSqlEnv(): string {
+  const host = process.env.SQL_HOST?.trim();
+  const user = process.env.SQL_USER?.trim();
+  const pass = process.env.SQL_PASSWORD;
+  const db = process.env.SQL_DB_NAME?.trim();
+  if (!host || host.startsWith('/cloudsql') || !user || !pass || !db) return '';
+  const ssl = process.env.SQL_SSL === 'true' ? '?sslmode=require' : '';
+  return `postgresql://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host.split(':')[0]}/${db}${ssl}`;
+}
+
+app.get('/api/internal/neon-dsn', (req, res) => {
+  const expected = process.env.DX_BRIDGE_TOKEN?.trim() || '';
+  const provided = String(req.headers['x-bridge-token'] || '');
+  if (
+    !expected ||
+    provided.length !== expected.length ||
+    !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))
+  ) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  const url = process.env.POSTGRES_URL?.trim() || buildDsnFromSqlEnv();
+  if (!url) return res.status(404).json({ error: 'Not found' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ url });
+});
+
 // ─── Routes API Articles ──────────────────────────────────────────────────────
 
 // GET tous les articles

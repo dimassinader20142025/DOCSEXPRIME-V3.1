@@ -1,4 +1,5 @@
 import { Client } from 'pg';
+import { getPostgresUrl } from './index.ts';
 
 // One-shot copy of the legacy Cloud SQL data (users + personal journal) into the
 // shared PostgreSQL. Cloud Run is the only client that can reach that instance
@@ -6,9 +7,8 @@ import { Client } from 'pg';
 const SOURCE_HOST = process.env.SQL_HOST?.trim() || '';
 
 export async function migrateLegacyCloudSql(): Promise<void> {
-  if (process.env.CLOUDSQL_EXPORT_TO_NEON !== 'true') return;
   if (!SOURCE_HOST.startsWith('/cloudsql')) return;
-  const destUrl = process.env.POSTGRES_URL?.trim();
+  const destUrl = getPostgresUrl();
   if (!destUrl) return;
 
   const src = new Client({

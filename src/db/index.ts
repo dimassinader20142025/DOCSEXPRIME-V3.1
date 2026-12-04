@@ -8,10 +8,17 @@ declare global {
 
 // POSTGRES_URL takes precedence so a host whose SQL_* are injected by a platform
 // (Cloud Run socket) can still be pointed at an external managed PostgreSQL.
-export const postgresUrl = process.env.POSTGRES_URL?.trim() || '';
-export const isPostgresConfigured = Boolean(
-  postgresUrl || (process.env.SQL_HOST?.trim() && process.env.SQL_DB_NAME?.trim())
-);
+// The URL is mutable: Cloud Run fills it at boot from the internal bridge.
+let postgresUrl = process.env.POSTGRES_URL?.trim() || '';
+
+export const getPostgresUrl = () => postgresUrl;
+
+export function setPostgresUrl(url: string): void {
+  postgresUrl = url.trim();
+}
+
+export const isPostgresConfigured = () =>
+  Boolean(postgresUrl || (process.env.SQL_HOST?.trim() && process.env.SQL_DB_NAME?.trim()));
 
 // Managed providers usually require TLS. Opt-in to avoid breaking hosts where
 // the existing pool already connects without SSL.
@@ -20,8 +27,9 @@ const postgresSsl =
 
 export const createPool = () => {
   if (!global._postgresPool) {
+    const url = getPostgresUrl();
     global._postgresPool = new Pool(
-      postgresUrl
+      url
         ? {
             connectionString: postgresUrl,
             ssl: { rejectUnauthorized: false },

@@ -2,13 +2,15 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import { createPool, isPostgresConfigured } from './db/index.ts';
+import { tryBootstrapNeonDsn } from './db/bootstrapNeon.ts';
 
 const DATA_DIR = process.env.DATA_DIR?.trim() || path.join(process.cwd(), 'data');
 const SQLITE_PATH = path.join(DATA_DIR, 'docsexprime.db');
 
-// PostgreSQL is used when SQL_HOST/SQL_DB_NAME are present; otherwise the local
-// SQLite file remains the store (dev machines, and hosts without SQL_* configured).
-let usePostgres = isPostgresConfigured;
+// PostgreSQL is used when POSTGRES_URL or SQL_*+SQL_DB_NAME resolve; otherwise
+// the local SQLite file remains the store (dev machines, hosts without SQL_*).
+// Reset at initDataStore() because POSTGRES_URL can arrive at boot (bridge).
+let usePostgres = false;
 let sqliteInstance: InstanceType<typeof Database> | null = null;
 
 let pgReadyPromise: Promise<void> | null = null;
@@ -247,6 +249,9 @@ function pgReady(): Promise<void> {
  * SQL_* setting degrades to the previous behavior instead of taking the API down.
  */
 export async function initDataStore(): Promise<void> {
+  await tryBootstrapNeonDsn();
+  usePostgres = isPostgresConfigured();
+
   if (!usePostgres) {
     getSqlite();
     return;
