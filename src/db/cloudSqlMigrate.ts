@@ -5,9 +5,10 @@ import { getPostgresUrl } from './index.ts';
 // shared PostgreSQL. Cloud Run is the only client that can reach that instance
 // (Unix socket, no IP), hence the migration runs inside the app container.
 const SOURCE_HOST = process.env.SQL_HOST?.trim() || '';
+const SOURCE_IS_SOCKET = SOURCE_HOST.startsWith('/cloudsql') || SOURCE_HOST.startsWith('/app/cloudsql');
 
 export async function migrateLegacyCloudSql(): Promise<void> {
-  if (!SOURCE_HOST.startsWith('/cloudsql')) return;
+  if (!SOURCE_IS_SOCKET) return;
   const destUrl = getPostgresUrl();
   if (!destUrl) return;
 

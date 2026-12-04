@@ -25,7 +25,9 @@ async function fetchIdentityToken(): Promise<string> {
 
 export async function tryBootstrapNeonDsn(): Promise<boolean> {
   if (getPostgresUrl()) return true;
-  if (!process.env.SQL_HOST?.trim().startsWith('/cloudsql')) return false;
+  const host = process.env.SQL_HOST?.trim() || '';
+  const onCloudSqlSocket = host.startsWith('/cloudsql') || host.startsWith('/app/cloudsql');
+  if (!onCloudSqlSocket) return false;
 
   // Render's free tier sleeps when idle and needs ~50s to wake; retry before
   // giving up, otherwise Cloud Run would boot into an isolated SQLite store.
