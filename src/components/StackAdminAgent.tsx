@@ -95,6 +95,44 @@ export default function StackAdminAgent({
   const [aiError, setAiError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
 
+  const ADMIN_KEY_STORAGE = 'docsexprime.opsKey';
+  const [adminKey, setAdminKey] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(ADMIN_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [adminKeyInput, setAdminKeyInput] = useState('');
+  const [adminGateError, setAdminGateError] = useState<string | null>(null);
+  const [adminGateDenied, setAdminGateDenied] = useState(false);
+
+  const unlockOps = () => {
+    const key = adminKeyInput.trim();
+    if (!key) return;
+    try {
+      sessionStorage.setItem(ADMIN_KEY_STORAGE, key);
+    } catch {}
+    setAdminKey(key);
+    setAdminKeyInput('');
+    setAdminGateError(null);
+    setAdminGateDenied(false);
+  };
+
+  const handleAdminOpsError = (data: any): boolean => {
+    const code = typeof data?.code === 'string' ? data.code : '';
+    if (!code.startsWith('ADMIN_OPS')) return false;
+    if (code === 'ADMIN_OPS_DENIED') {
+      try {
+        sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+      } catch {}
+      setAdminKey('');
+    }
+    setAdminGateDenied(true);
+    setAdminGateError(data?.error || 'Accès admin Ops refusé.');
+    return true;
+  };
+
   const clientBackends = getApiBaseUrls();
   const activeBackend = useSyncExternalStore(subscribeToActiveBackend, getActiveBackendInfo);
 
@@ -194,6 +232,7 @@ export default function StackAdminAgent({
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${clinicianToken}`,
+            'X-Admin-Ops-Key': adminKey,
           },
           body: JSON.stringify({ includeAiProbe }),
         },
@@ -206,6 +245,9 @@ export default function StackAdminAgent({
       }
 
       const data = await response.json().catch(() => null);
+      if (data && handleAdminOpsError(data)) {
+        return;
+      }
       if (!response.ok || !data) {
         throw new Error(data?.error || `HTTP ${response.status}`);
       }
@@ -218,8 +260,9 @@ export default function StackAdminAgent({
   };
 
   useEffect(() => {
+    if (!adminKey) return;
     void runDiagnostics(false);
-  }, []);
+  }, [adminKey]);
 
   const analyzeWithAi = async (customPrompt?: string) => {
     const promptText = (customPrompt ?? adminQuestion).trim();
@@ -235,6 +278,7 @@ export default function StackAdminAgent({
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${clinicianToken}`,
+            'X-Admin-Ops-Key': adminKey,
           },
           body: JSON.stringify({
             question: promptText || undefined,
@@ -251,6 +295,9 @@ export default function StackAdminAgent({
       }
 
       const data = await response.json().catch(() => null);
+      if (data && handleAdminOpsError(data)) {
+        return;
+      }
       if (!response.ok || !data?.analysis) {
         throw new Error(data?.error || `HTTP ${response.status}`);
       }
@@ -288,6 +335,65 @@ export default function StackAdminAgent({
           'Verify whether Render to Cloud Run failover and Cloudflare Pages CORS are healthy.',
           'Which GitHub Actions secrets should I set for multi-server deployment sync?',
         ];
+
+  if (!adminKey || adminGateDenied) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm max-w-xl mx-auto space-y-4 animate-fade-in">
+        <div className="flex items-center gap-2">
+          <ShieldCheck size={18} className="text-indigo-600" />
+          <h3 className="text-sm font-bold text-slate-900">
+            {language === 'fr'
+              ? 'Console Ops — accès administrateur'
+              : language === 'ar'
+              ? 'وحدة العمليات — دخول المسؤول'
+              : 'Ops Console — administrator access'}
+          </h3>
+        </div>
+        <p className="text-xs text-slate-500">
+          {language === 'fr'
+            ? "Cette console est réservée à l'administrateur. Saisissez la clé ADMIN_OPS_KEY pour continuer."
+            : language === 'ar'
+            ? 'هذه الوحدة مخصصة للمسؤول. أدخل مفتاح ADMIN_OPS_KEY للمتابعة.'
+            : 'This console is restricted to the administrator. Enter the ADMIN_OPS_KEY to continue.'}
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            unlockOps();
+          }}
+          className="flex gap-2"
+        >
+          <input
+            type="password"
+            autoComplete="off"
+            value={adminKeyInput}
+            onChange={(e) => setAdminKeyInput(e.target.value)}
+            placeholder={
+              language === 'fr'
+                ? 'Clé admin Ops'
+                : language === 'ar'
+                ? 'مفتاح المسؤول'
+                : 'Ops admin key'
+            }
+            className="flex-1 bg-slate-50 border border-slate-200 focus:bg-white focus:border-indigo-500 focus:outline-none rounded-xl px-3.5 py-2.5 text-xs text-slate-800"
+          />
+          <button
+            type="submit"
+            disabled={!adminKeyInput.trim()}
+            className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-40"
+          >
+            {language === 'fr' ? 'Déverrouiller' : language === 'ar' ? 'فتح' : 'Unlock'}
+          </button>
+        </form>
+        {adminGateError && (
+          <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl px-3 py-2 text-xs flex items-center gap-2">
+            <AlertTriangle size={14} className="text-rose-600 shrink-0" />
+            <span>{adminGateError}</span>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 animate-fade-in">

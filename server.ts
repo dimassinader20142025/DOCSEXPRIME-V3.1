@@ -102,7 +102,7 @@ app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Ops-Key');
   }
   if (req.method === 'OPTIONS') {
     return res.sendStatus(204);
@@ -285,6 +285,30 @@ function requireClinicianAuth(req: express.Request, res: express.Response, next:
     });
   }
   (req as any).clinician = payload;
+  next();
+}
+
+function requireAdminOps(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const expected = (process.env.ADMIN_OPS_KEY || '').trim();
+  if (!expected) {
+    return res.status(503).json({
+      success: false,
+      error: 'Console Ops non configurée sur ce serveur (ADMIN_OPS_KEY absent).',
+      code: 'ADMIN_OPS_NOT_CONFIGURED',
+    });
+  }
+  const provided = String(req.headers['x-admin-ops-key'] || '').trim();
+  const providedBuf = Buffer.from(provided);
+  const expectedBuf = Buffer.from(expected);
+  const valid =
+    providedBuf.length === expectedBuf.length && timingSafeEqual(providedBuf, expectedBuf);
+  if (!valid) {
+    return res.status(403).json({
+      success: false,
+      error: 'Clé admin Ops invalide.',
+      code: 'ADMIN_OPS_DENIED',
+    });
+  }
   next();
 }
 
@@ -846,7 +870,7 @@ async function probeAllowedTarget(
   }
 }
 
-app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) => {
+app.post('/api/admin/diagnostics/run', requireClinicianAuth, requireAdminOps, async (req, res) => {
   try {
     const includeAiProbe = Boolean(req.body?.includeAiProbe);
     const callerToken = extractBearerToken(req);
@@ -1069,7 +1093,7 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
   }
 });
 
-app.post('/api/admin/diagnostics/analyze', requireClinicianAuth, async (req, res) => {
+app.post('/api/admin/diagnostics/analyze', requireClinicianAuth, requireAdminOps, async (req, res) => {
   const { question, snapshot, language = 'fr' } = req.body || {};
   const cleanQuestion =
     typeof question === 'string' && question.trim()
