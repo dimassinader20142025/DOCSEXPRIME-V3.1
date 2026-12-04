@@ -25,6 +25,44 @@ export const clinicalJournalEntries = pgTable('clinical_journal_entries', {
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
 
+export const questions = pgTable('questions', {
+  id: text('id').primaryKey(),
+  question: text('question').notNull(),
+  answer: text('answer'),
+  language: text('language').notNull().default('fr'),
+  authorAge: integer('author_age'),
+  authorGender: text('author_gender'),
+  clinicalNote: text('clinical_note'),
+  createdAt: text('created_at').notNull(),
+  answeredAt: text('answered_at'),
+});
+
+export const articles = pgTable('articles', {
+  id: text('id').primaryKey(),
+  rubricId: text('rubric_id').notNull(),
+  titleFr: text('title_fr').notNull(),
+  titleAr: text('title_ar').notNull(),
+  titleEn: text('title_en').notNull(),
+  summaryFr: text('summary_fr'),
+  summaryAr: text('summary_ar'),
+  summaryEn: text('summary_en'),
+  contentFr: text('content_fr').notNull(),
+  contentAr: text('content_ar').notNull(),
+  contentEn: text('content_en').notNull(),
+  imageUrl: text('image_url'),
+  isVideo: integer('is_video').default(0),
+  videoUrl: text('video_url'),
+  references: text('references'),
+  scientific: integer('scientific').default(0),
+  createdAt: text('created_at').notNull(),
+});
+
+export const clinicianConfig = pgTable('clinician_config', {
+  id: text('id').primaryKey(),
+  passcodeHash: text('passcode_hash').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
   journalEntries: many(clinicalJournalEntries),
 }));

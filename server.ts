@@ -13,8 +13,10 @@ import {
   deleteArticle,
   getClinicianPasscodeHash,
   claimClinicianPasscodeHash,
+  upsertArticleSeed,
+  initDataStore,
+  getDataStoreMode,
   DBArticle,
-  db,
 } from './src/db.js';
 import { articles as staticArticles } from './src/data/articles.js';
 import { detectCrisisProtocol, buildCrisisFallbackReply } from './src/utils/crisisProtocol.js';
@@ -319,10 +321,10 @@ function dbRowToArticle(row: any) {
 
 // ─── Seeding initial (s'exécute une seule fois si la DB est vide) ─────────────
 
-function seedDatabase() {
+async function seedDatabase() {
   // Seeder les questions de démonstration
-  const questionCount = (db as any).prepare('SELECT COUNT(*) as c FROM questions').get() as { c: number };
-  if (questionCount.c === 0) {
+  const existingQuestions = await getAllQuestions();
+  if (existingQuestions.length === 0) {
     const seedQuestions = [
       {
         id: randomUUID(),
@@ -353,48 +355,16 @@ function seedDatabase() {
       },
     ];
 
-    const stmt = (db as any).prepare(`
-      INSERT INTO questions (id, question, answer, language, author_age, author_gender, clinical_note, created_at, answered_at)
-      VALUES (@id, @question, @answer, @language, @authorAge, @authorGender, @clinicalNote, @createdAt, @answeredAt)
-    `);
-    for (const q of seedQuestions) stmt.run(q);
+    for (const q of seedQuestions) {
+      await insertQuestion(q);
+    }
     console.log('[DB] ✅ Questions de démonstration seedées');
   }
 
   // Seeder et synchroniser tous les articles médicaux et scientifiques v4.0
-  const upsertArticleStmt = (db as any).prepare(`
-    INSERT INTO articles (
-      id, rubric_id, title_fr, title_ar, title_en,
-      summary_fr, summary_ar, summary_en,
-      content_fr, content_ar, content_en,
-      image_url, is_video, video_url, "references", scientific, created_at
-    ) VALUES (
-      @id, @rubric_id, @title_fr, @title_ar, @title_en,
-      @summary_fr, @summary_ar, @summary_en,
-      @content_fr, @content_ar, @content_en,
-      @image_url, @is_video, @video_url, @references, @scientific, @created_at
-    )
-    ON CONFLICT(id) DO UPDATE SET
-      rubric_id = excluded.rubric_id,
-      title_fr = excluded.title_fr,
-      title_ar = excluded.title_ar,
-      title_en = excluded.title_en,
-      summary_fr = excluded.summary_fr,
-      summary_ar = excluded.summary_ar,
-      summary_en = excluded.summary_en,
-      content_fr = excluded.content_fr,
-      content_ar = excluded.content_ar,
-      content_en = excluded.content_en,
-      image_url = excluded.image_url,
-      is_video = excluded.is_video,
-      video_url = excluded.video_url,
-      "references" = excluded."references",
-      scientific = excluded.scientific
-  `);
-
   const now = new Date().toISOString();
   for (const a of staticArticles) {
-    upsertArticleStmt.run({
+    await upsertArticleSeed({
       id: a.id,
       rubric_id: a.rubricId,
       title_fr: a.title.fr,
@@ -417,19 +387,24 @@ function seedDatabase() {
   console.log(`[DB] ✅ ${staticArticles.length} articles synchronisés (DocSexprime v4.0)`);
 }
 
-seedDatabase();
+// (initialisation et seeding effectués au démarrage, voir startServer)
 
 // ─── Health Route ─────────────────────────────────────────────────────────────
 app.get(['/api/health', '/health'], (_req, res) => {
-  res.json({ status: 'ok', server: 'DocSexprime Tunisia v4.0', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'ok',
+    server: 'DocSexprime Tunisia v4.0',
+    dataStore: getDataStoreMode(),
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // ─── Routes API Articles ──────────────────────────────────────────────────────
 
 // GET tous les articles
-app.get('/api/articles', (_req, res) => {
+app.get('/api/articles', async (_req, res) => {
   try {
-    const rows = getAllArticles();
+    const rows = await getAllArticles();
     if (!rows || rows.length === 0) {
       // Fallback vers les articles statiques si la DB est en cours d'initialisation
       return res.json(staticArticles);
@@ -442,7 +417,7 @@ app.get('/api/articles', (_req, res) => {
 });
 
 // POST créer un article (Dashboard Admin - Protégé)
-app.post('/api/articles', requireClinicianAuth, (req, res) => {
+app.post('/api/articles', requireClinicianAuth, async (req, res) => {
   try {
     const { rubricId, title, summary, content, imageUrl, isVideo, videoUrl, references, scientific } = req.body || {};
 
@@ -481,7 +456,7 @@ app.post('/api/articles', requireClinicianAuth, (req, res) => {
       created_at: new Date().toISOString(),
     };
 
-    insertArticle(newArticle);
+    await insertArticle(newArticle);
     res.status(201).json(dbRowToArticle(newArticle));
   } catch (err: any) {
     console.error('Error inserting article:', err);
@@ -490,10 +465,10 @@ app.post('/api/articles', requireClinicianAuth, (req, res) => {
 });
 
 // DELETE supprimer un article (Protégé)
-app.delete('/api/articles/:id', requireClinicianAuth, (req, res) => {
+app.delete('/api/articles/:id', requireClinicianAuth, async (req, res) => {
   try {
     const { id } = req.params;
-    const deleted = deleteArticle(id);
+    const deleted = await deleteArticle(id);
     if (!deleted) return res.status(404).json({ error: 'Article not found' });
     res.json({ success: true, message: 'Article deleted successfully' });
   } catch (err: any) {
@@ -505,9 +480,9 @@ app.delete('/api/articles/:id', requireClinicianAuth, (req, res) => {
 // ─── Routes API Questions ─────────────────────────────────────────────────────
 
 // GET toutes les questions
-app.get('/api/questions', (_req, res) => {
+app.get('/api/questions', async (_req, res) => {
   try {
-    const rows = getAllQuestions();
+    const rows = await getAllQuestions();
     res.json(rows.map(dbRowToQAPair));
   } catch (err: any) {
     console.error('Error in /api/questions:', err);
@@ -516,7 +491,7 @@ app.get('/api/questions', (_req, res) => {
 });
 
 // POST soumettre une nouvelle question anonyme
-app.post('/api/questions', (req, res) => {
+app.post('/api/questions', async (req, res) => {
   const { question, language, authorAge, authorGender } = req.body;
   if (!question?.trim()) {
     return res.status(400).json({ error: 'Question text is required' });
@@ -531,12 +506,17 @@ app.post('/api/questions', (req, res) => {
     createdAt:   new Date().toISOString(),
   };
 
-  insertQuestion(newQ);
+  try {
+    await insertQuestion(newQ);
+  } catch (err: any) {
+    console.error('Error inserting question:', err);
+    return res.status(500).json({ error: 'Internal Server Error', message: err.message });
+  }
   res.status(201).json(dbRowToQAPair({ ...newQ, author_age: newQ.authorAge, author_gender: newQ.authorGender, created_at: newQ.createdAt, answer: null, clinical_note: null, answered_at: null }));
 });
 
 // POST publier une réponse de clinicien (Protégé)
-app.post('/api/questions/:id/answer', requireClinicianAuth, (req, res) => {
+app.post('/api/questions/:id/answer', requireClinicianAuth, async (req, res) => {
   const { id } = req.params;
   const { answer, clinicalNote } = req.body || {};
 
@@ -544,104 +524,124 @@ app.post('/api/questions/:id/answer', requireClinicianAuth, (req, res) => {
     return res.status(400).json({ error: 'Answer text is required' });
   }
 
-  const answeredAt = new Date().toISOString();
-  const note = typeof clinicalNote === 'string' && clinicalNote.trim() ? clinicalNote.trim() : null;
-  const updated = answerQuestion(id, answer.trim(), note, answeredAt);
+  try {
+    const answeredAt = new Date().toISOString();
+    const note = typeof clinicalNote === 'string' && clinicalNote.trim() ? clinicalNote.trim() : null;
+    const updated = await answerQuestion(id, answer.trim(), note, answeredAt);
 
-  if (!updated) return res.status(404).json({ error: 'Question not found' });
+    if (!updated) return res.status(404).json({ error: 'Question not found' });
 
-  // Retourner la question mise à jour
-  const rows = getAllQuestions();
-  const q = rows.find(r => r.id === id);
-  res.json(dbRowToQAPair(q));
+    // Retourner la question mise à jour
+    const rows = await getAllQuestions();
+    const q = rows.find(r => r.id === id);
+    return res.json(dbRowToQAPair(q));
+  } catch (err: any) {
+    console.error('Error answering question:', err);
+    return res.status(500).json({ error: 'Internal Server Error', message: err.message });
+  }
 });
 
 // ─── Routes Authentification & Sécurité Praticien ────────────────────────────
-app.get('/api/auth/clinician/status', (_req, res) => {
-  const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
-  const dbHash = getClinicianPasscodeHash();
-  res.json({
-    configured: Boolean(envPasscode || dbHash),
-  });
+app.get('/api/auth/clinician/status', async (_req, res) => {
+  try {
+    const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
+    const dbHash = await getClinicianPasscodeHash();
+    res.json({
+      configured: Boolean(envPasscode || dbHash),
+    });
+  } catch (err: any) {
+    console.error('Error checking clinician status:', err);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
 });
 
-app.post('/api/auth/clinician/setup', (req, res) => {
-  const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
-  const existingHash = getClinicianPasscodeHash();
+app.post('/api/auth/clinician/setup', async (req, res) => {
+  try {
+    const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
+    const existingHash = await getClinicianPasscodeHash();
 
-  if (envPasscode || existingHash) {
-    return res.status(409).json({
-      success: false,
-      error: 'Un code praticien est déjà configuré.',
-    });
-  }
-
-  const { passcode } = req.body || {};
-  if (typeof passcode !== 'string') {
-    return res.status(400).json({
-      success: false,
-      error: 'Veuillez saisir un code d\'accès valide.',
-    });
-  }
-
-  const trimmed = passcode.trim();
-  if (trimmed.length < 8 || trimmed.length > 128) {
-    return res.status(400).json({
-      success: false,
-      error: 'Le code d\'accès doit contenir au moins 8 caractères.',
-    });
-  }
-
-  const passcodeHash = hashPasscode(trimmed);
-  const claimed = claimClinicianPasscodeHash(passcodeHash, new Date().toISOString());
-  if (!claimed) {
-    return res.status(409).json({
-      success: false,
-      error: 'Un code praticien est déjà configuré.',
-    });
-  }
-
-  const token = signClinicianToken();
-  return res.status(201).json({
-    success: true,
-    token,
-    role: 'certified_clinician',
-  });
-});
-
-app.post('/api/auth/clinician', (req, res) => {
-  const { passcode } = req.body || {};
-  if (!passcode || typeof passcode !== 'string' || !passcode.trim()) {
-    return res.status(400).json({ success: false, error: 'Veuillez saisir un code d\'accès.' });
-  }
-
-  const candidate = passcode.trim();
-  const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
-
-  let isValid = false;
-  if (envPasscode) {
-    isValid = verifyEnvPasscode(candidate, envPasscode);
-  } else {
-    const dbHash = getClinicianPasscodeHash();
-    if (!dbHash) {
+    if (envPasscode || existingHash) {
       return res.status(409).json({
         success: false,
-        needsSetup: true,
-        error: 'Aucun code praticien n\'est encore configuré. Veuillez définir le code initial.',
+        error: 'Un code praticien est déjà configuré.',
       });
     }
-    isValid = verifyScryptPasscode(candidate, dbHash);
-  }
 
-  if (isValid) {
-    return res.json({
+    const { passcode } = req.body || {};
+    if (typeof passcode !== 'string') {
+      return res.status(400).json({
+        success: false,
+        error: 'Veuillez saisir un code d\'accès valide.',
+      });
+    }
+
+    const trimmed = passcode.trim();
+    if (trimmed.length < 8 || trimmed.length > 128) {
+      return res.status(400).json({
+        success: false,
+        error: 'Le code d\'accès doit contenir au moins 8 caractères.',
+      });
+    }
+
+    const passcodeHash = hashPasscode(trimmed);
+    const claimed = await claimClinicianPasscodeHash(passcodeHash, new Date().toISOString());
+    if (!claimed) {
+      return res.status(409).json({
+        success: false,
+        error: 'Un code praticien est déjà configuré.',
+      });
+    }
+
+    const token = signClinicianToken();
+    return res.status(201).json({
       success: true,
-      token: signClinicianToken(),
+      token,
       role: 'certified_clinician',
     });
+  } catch (err: any) {
+    console.error('Error setting clinician passcode:', err);
+    return res.status(500).json({ success: false, error: 'Internal Server Error' });
   }
+});
 
-  return res.status(401).json({ success: false, error: 'Code d\'accès clinicien invalide.' });
+app.post('/api/auth/clinician', async (req, res) => {
+  try {
+    const { passcode } = req.body || {};
+    if (!passcode || typeof passcode !== 'string' || !passcode.trim()) {
+      return res.status(400).json({ success: false, error: 'Veuillez saisir un code d\'accès.' });
+    }
+
+    const candidate = passcode.trim();
+    const envPasscode = (process.env.CLINICIAN_PASSCODE || '').trim();
+
+    let isValid = false;
+    if (envPasscode) {
+      isValid = verifyEnvPasscode(candidate, envPasscode);
+    } else {
+      const dbHash = await getClinicianPasscodeHash();
+      if (!dbHash) {
+        return res.status(409).json({
+          success: false,
+          needsSetup: true,
+          error: 'Aucun code praticien n\'est encore configuré. Veuillez définir le code initial.',
+        });
+      }
+      isValid = verifyScryptPasscode(candidate, dbHash);
+    }
+
+    if (isValid) {
+      return res.json({
+        success: true,
+        token: signClinicianToken(),
+        role: 'certified_clinician',
+      });
+    }
+
+    return res.status(401).json({ success: false, error: 'Code d\'accès clinicien invalide.' });
+  } catch (err: any) {
+    console.error('Error authenticating clinician:', err);
+    return res.status(500).json({ success: false, error: 'Internal Server Error' });
+  }
 });
 
 app.post('/api/auth/clinician/logout', (req, res) => {
@@ -664,16 +664,21 @@ app.get('/api/auth/clinician/verify', requireClinicianAuth, (_req, res) => {
 });
 
 // ─── Route Export Données Cliniques (JSON - Protégée) ─────────────────────────
-app.get('/api/export/qa', requireClinicianAuth, (_req, res) => {
-  const questions = getAllQuestions().map(dbRowToQAPair);
-  res.setHeader('Content-Type', 'application/json');
-  res.setHeader('Content-Disposition', 'attachment; filename="docsexprime_qa_export.json"');
-  res.json({
-    platform: "DocSexprime Tunisia v4.0",
-    exportedAt: new Date().toISOString(),
-    totalQuestions: questions.length,
-    questions,
-  });
+app.get('/api/export/qa', requireClinicianAuth, async (_req, res) => {
+  try {
+    const questions = (await getAllQuestions()).map(dbRowToQAPair);
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', 'attachment; filename="docsexprime_qa_export.json"');
+    res.json({
+      platform: "DocSexprime Tunisia v4.0",
+      exportedAt: new Date().toISOString(),
+      totalQuestions: questions.length,
+      questions,
+    });
+  } catch (err: any) {
+    console.error('Error exporting Q&A:', err);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
 });
 
 // ─── Routes Agent Admin & Diagnostic Stack (Protégées Praticien) ──────────────
@@ -812,8 +817,8 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
     const includeAiProbe = Boolean(req.body?.includeAiProbe);
     const callerToken = extractBearerToken(req);
 
-    const allArticles = getAllArticles();
-    const allQuestions = getAllQuestions();
+    const allArticles = await getAllArticles();
+    const allQuestions = await getAllQuestions();
     const unansweredQuestionsCount = allQuestions.filter((q) => !q.answer).length;
 
     const runtime = {
@@ -1701,6 +1706,9 @@ async function startServer() {
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
+
+    await initDataStore();
+    await seedDatabase();
 
     const server = app.listen(PORT, '0.0.0.0', () => {
       console.log(`\n  VITE v6.2.3  ready in 150 ms\n`);
