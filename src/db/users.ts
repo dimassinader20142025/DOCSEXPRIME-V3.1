@@ -1,5 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm';
-import { sqlDb } from './index.ts';
+import { getSqlDb } from './index.ts';
 import { clinicalJournalEntries, users } from './schema.ts';
 
 export async function getOrCreateUser(
@@ -9,7 +9,7 @@ export async function getOrCreateUser(
   preferredLanguage?: string
 ) {
   try {
-    const result = await sqlDb
+    const result = await getSqlDb()
       .insert(users)
       .values({
         uid,
@@ -37,7 +37,7 @@ export async function getOrCreateUser(
 
 export async function getUserJournalEntries(uid: string) {
   try {
-    return await sqlDb
+    return await getSqlDb()
       .select({
         id: clinicalJournalEntries.id,
         title: clinicalJournalEntries.title,
@@ -72,7 +72,7 @@ export async function createUserJournalEntry(
 ) {
   try {
     const userRecord = await getOrCreateUser(uid, email, input.displayName, input.language);
-    const inserted = await sqlDb
+    const inserted = await getSqlDb()
       .insert(clinicalJournalEntries)
       .values({
         userId: userRecord.id,
@@ -93,7 +93,7 @@ export async function createUserJournalEntry(
 
 export async function deleteUserJournalEntry(uid: string, entryId: number): Promise<boolean> {
   try {
-    const existingUser = await sqlDb
+    const existingUser = await getSqlDb()
       .select({ id: users.id })
       .from(users)
       .where(eq(users.uid, uid))
@@ -103,7 +103,7 @@ export async function deleteUserJournalEntry(uid: string, entryId: number): Prom
       return false;
     }
 
-    const deleted = await sqlDb
+    const deleted = await getSqlDb()
       .delete(clinicalJournalEntries)
       .where(
         and(
