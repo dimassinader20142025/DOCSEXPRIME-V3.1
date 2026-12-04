@@ -871,6 +871,7 @@ app.post('/api/admin/diagnostics/run', requireClinicianAuth, async (req, res) =>
         process.env.VITE_GOOGLE_MAPS_API_KEY?.trim() || process.env.GOOGLE_MAPS_API_KEY?.trim()
       ),
       allowedOrigins: Array.from(allowedOriginsSet),
+      dataStore: getDataStoreMode(),
     };
 
     const targets = await Promise.all(
