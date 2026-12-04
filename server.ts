@@ -20,6 +20,7 @@ import {
 } from './src/db.js';
 import { articles as staticArticles } from './src/data/articles.js';
 import { migrateLegacyCloudSql } from './src/db/cloudSqlMigrate.js';
+import { verifyGoogleIdToken } from './src/db/googleIdTokenVerify.js';
 import { detectCrisisProtocol, buildCrisisFallbackReply } from './src/utils/crisisProtocol.js';
 import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
 import {
@@ -402,7 +403,11 @@ app.get(['/api/health', '/health'], (_req, res) => {
 
 // ─── Pont Neon (interne) ─────────────────────────────────────────────────────
 // Le service Render détient le DSN Neon ; Cloud Run le récupère au démarrage.
-// Le pont n'existe que si DX_BRIDGE_TOKEN est défini (Render uniquement).
+// Seul un jeton d'identité Google signé pour le compte de service Cloud Run est
+// accepté — aucun secret partagé n'est stocké nulle part.
+
+const NEON_BRIDGE_AUDIENCE = 'docsexprime-neon-bridge';
+const NEON_BRIDGE_SA = '250394056850-compute@developer.gserviceaccount.com';
 
 function buildDsnFromSqlEnv(): string {
   const host = process.env.SQL_HOST?.trim();
@@ -414,16 +419,14 @@ function buildDsnFromSqlEnv(): string {
   return `postgresql://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host.split(':')[0]}/${db}${ssl}`;
 }
 
-app.get('/api/internal/neon-dsn', (req, res) => {
-  const expected = process.env.DX_BRIDGE_TOKEN?.trim() || '';
-  const provided = String(req.headers['x-bridge-token'] || '');
-  if (
-    !expected ||
-    provided.length !== expected.length ||
-    !timingSafeEqual(Buffer.from(provided), Buffer.from(expected))
-  ) {
-    return res.status(404).json({ error: 'Not found' });
-  }
+app.get('/api/internal/neon-dsn', async (req, res) => {
+  const header = String(req.headers.authorization || '');
+  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const authorized =
+    token.length > 0 &&
+    (await verifyGoogleIdToken(token, NEON_BRIDGE_AUDIENCE, NEON_BRIDGE_SA).catch(() => false));
+  if (!authorized) return res.status(404).json({ error: 'Not found' });
+
   const url = process.env.POSTGRES_URL?.trim() || buildDsnFromSqlEnv();
   if (!url) return res.status(404).json({ error: 'Not found' });
   res.setHeader('Cache-Control', 'no-store');

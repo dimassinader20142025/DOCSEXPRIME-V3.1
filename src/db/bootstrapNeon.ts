@@ -1,25 +1,38 @@
 import { getPostgresUrl, setPostgresUrl } from './index.ts';
 
-const BRIDGE_URL = 'https://docsexprime-v3-1.onrender.com/api/internal/neon-dsn';
+// Cloud Run's SQL_* point at the AI Studio Cloud SQL socket and its Secrets
+// panel is not writable for this account. The Render deployment owns the Neon
+// DSN, so it exposes it on an endpoint gated by Google identity-token checks;
+// we fetch it once at boot and keep it in memory only (never logged/persisted).
 
-/**
- * Cloud Run's SQL_* point at the AI Studio Cloud SQL socket and its Secrets
- * panel is not writable for this account. The Render deployment owns the Neon
- * DSN, so it exposes it on a token-gated endpoint; we fetch it once at boot and
- * keep it in memory only (never logged or persisted).
- */
+const BRIDGE_URL = 'https://docsexprime-v3-1.onrender.com/api/internal/neon-dsn';
+const BRIDGE_AUDIENCE = 'docsexprime-neon-bridge';
+
+async function fetchIdentityToken(): Promise<string> {
+  const url =
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity' +
+    `?audience=${encodeURIComponent(BRIDGE_AUDIENCE)}&format=full`;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 8000);
+  try {
+    const res = await fetch(url, { headers: { 'Metadata-Flavor': 'Google' }, signal: abort.signal });
+    if (!res.ok) throw new Error(`metadata HTTP ${res.status}`);
+    return (await res.text()).trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function tryBootstrapNeonDsn(): Promise<boolean> {
   if (getPostgresUrl()) return true;
   if (!process.env.SQL_HOST?.trim().startsWith('/cloudsql')) return false;
 
-  const token = process.env.SESSION_SECRET?.trim();
-  if (!token) return false;
-
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), 10000);
+  const timer = setTimeout(() => abort.abort(), 12000);
   try {
+    const idToken = await fetchIdentityToken();
     const res = await fetch(BRIDGE_URL, {
-      headers: { 'x-bridge-token': token },
+      headers: { Authorization: `Bearer ${idToken}` },
       signal: abort.signal,
     });
     if (!res.ok) {
